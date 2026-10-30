@@ -41,11 +41,6 @@ namespace
 {
 using Steady = std::chrono::steady_clock;
 using Ns = std::chrono::nanoseconds;
-thread_local rcl_executor_t * partition_owner = nullptr;
-thread_local uint64_t partition_group = 0;
-thread_local uint64_t partition_generation = 0;
-thread_local uint32_t partition_heard = 0;
-thread_local size_t partition_lane = 0;
 
 // The middleware reports a sample once, to the callback installed at that time. Credits a removed
 // registration did not consume stay here for the next registration of the same handle.
@@ -62,13 +57,9 @@ struct Word
 
 struct Control
 {
-  // Partition threads sleep on their lane, so a notification wakes only its group's thread.
-  static constexpr size_t kLaneCount = 32;
   // Flags in the low bits: 1 stop, 2 interrupt.
   Word bell;
   std::atomic<uint32_t> heard{0};
-  std::atomic<bool> partitioned{false};
-  Word lanes[kLaneCount];
 #ifndef __linux__
   std::mutex mutex;
   std::condition_variable condition;
@@ -87,32 +78,11 @@ struct Control
 #endif
   }
 
-  // Reaches every waiter, including all partition threads.
   void ring(uint32_t flag = 0, int threads = INT_MAX) noexcept
   {
     int saved = errno;
     if (flag) {bell.value.fetch_or(flag, std::memory_order_seq_cst);}
     wake(bell, 4, threads);
-    if (partitioned.load(std::memory_order_seq_cst)) {
-      for (auto & lane : lanes) {wake(lane, 1, INT_MAX);}
-    }
-    errno = saved;
-  }
-
-  // Reaches the shared-mode threads, or only the supervisor in partition mode.
-  void ring_bell(int threads = INT_MAX) noexcept
-  {
-    int saved = errno;
-    wake(bell, 4, threads);
-    errno = saved;
-  }
-
-  void ring_lanes(uint32_t mask) noexcept
-  {
-    int saved = errno;
-    for (size_t lane = 0; mask; ++lane, mask >>= 1) {
-      if (mask & 1) {wake(lanes[lane], 1, INT_MAX);}
-    }
     errno = saved;
   }
 
@@ -147,12 +117,7 @@ struct Group
   : type(value) {}
   rcl_executor_group_type_t type;
   size_t active = 0;
-  int32_t priority = 0;
   bool enabled = true;
-  uint64_t generation = 0;
-  size_t lane = 0;
-  std::vector<std::shared_ptr<Entry>> round;
-  bool in_round = false;
 };
 struct Clock
 {
@@ -160,8 +125,6 @@ struct Clock
   rcl_clock_t * clock;
   Control * control;
   std::atomic<bool> dirty{true};
-  // Lanes of the groups with timers on this clock.
-  std::atomic<uint32_t> lanes{0};
   std::vector<Entry *> heap;
   void exchange(size_t a, size_t b);
   void up(size_t index);
@@ -180,11 +143,7 @@ struct Clock
 
   void changed() noexcept
   {
-    if (control->partitioned.load(std::memory_order_seq_cst)) {
-      control->ring_lanes(lanes.load(std::memory_order_acquire));
-    } else {
-      control->ring_bell();
-    }
+    control->ring();
   }
 };
 struct Entry
@@ -297,36 +256,18 @@ struct rcl_executor_s
   std::unordered_map<uint64_t, std::shared_ptr<Entry>> claims;
   std::unordered_map<uint64_t, std::unique_ptr<Clock>> clocks;
   std::deque<std::shared_ptr<Entry>> ready;
-  rcl_executor_selection_policy_t policy = RCL_EXECUTOR_FIFO;
   std::vector<std::shared_ptr<Entry>> round;
   bool in_round = false;
   uint64_t sequence = 0;
   uint64_t token_sequence = 0;
   uint64_t clock_sequence = 0;
-  size_t lane_sequence = 0;
   std::atomic<bool> spinning{false};
-  bool partitioned = false;
-  bool explicit_policy = true;
   rcl_executor_trace_client_t trace_client = RCL_EXECUTOR_TRACE_OTHER;
-  rcl_executor_thread_start_fn thread_start = nullptr;
-  void * thread_context = nullptr;
-
-  uint32_t lane_bit(uint64_t group) const
-  {
-    return 1u << groups.at(group).lane;
-  }
-
-  // Wakes the threads that may run a group's work: its partition thread, or shared threads.
-  void wake(uint32_t lanes, int threads)
-  {
-    if (partitioned) {control->ring_lanes(lanes);} else {control->ring_bell(threads);}
-  }
 
   static void notification(const void * data, size_t count)
   {
     auto entry = const_cast<Entry *>(static_cast<const Entry *>(data));
     auto self = entry->owner;
-    uint32_t lanes;
     {
       std::lock_guard<std::mutex> lock(self->mutex);
       if (!entry->registered) {
@@ -334,9 +275,8 @@ struct rcl_executor_s
         return;
       }
       self->enqueue(self->entries.at(entry->id), count);
-      lanes = self->lane_bit(entry->group);
     }
-    self->wake(lanes, 1);
+    self->control->ring(0, 1);
   }
 
   static void keep_residual(const Entry & entry, size_t count)
@@ -451,9 +391,6 @@ struct rcl_executor_s
         check(rcl_timer_is_ready(static_cast<const rcl_timer_t *>(entry->entity), &is_ready));
         if (is_ready) {
           enqueue(entries.at(entry->id), 1);
-          if (partitioned && !(partition_owner == this && entry->group == partition_group)) {
-            control->ring_lanes(lane_bit(entry->group));
-          }
         } else {
           schedule(*entry);
         }
@@ -464,14 +401,6 @@ struct rcl_executor_s
       }
       if (ros || clock.heap.empty()) {continue;}
       int64_t deadline = clock.heap.front()->deadline;
-      // A partition thread sleeps until its own group's next timer.
-      if (partitioned && partition_owner == this) {
-        deadline = INT64_MAX;
-        for (auto entry : clock.heap) {
-          if (entry->group == partition_group) {deadline = std::min(deadline, entry->deadline);}
-        }
-        if (deadline == INT64_MAX) {continue;}
-      }
       int64_t remaining = std::max<int64_t>(0, deadline - now);
       if (delay < 0 || remaining < delay) {delay = remaining;}
     }
@@ -482,7 +411,6 @@ struct rcl_executor_s
   {
     const auto & group = groups.at(entry.group);
     return entry.registered && entry.pending && group.enabled &&
-           (!partitioned || (partition_owner == this && entry.group == partition_group)) &&
            (group.type == RCL_EXECUTOR_REENTRANT || group.active == 0);
   }
 
@@ -515,38 +443,23 @@ struct rcl_executor_s
     auto allowed = [&](const auto & entry) {
         return count == 0 || std::find(excluded, excluded + count, entry->id) == excluded + count;
       };
-    if (policy == RCL_EXECUTOR_WAIT_SET) {
-      auto & round = partitioned && partition_owner == this ?
-        groups.at(partition_group).round : this->round;
-      auto & in_round = partitioned && partition_owner == this ?
-        groups.at(partition_group).in_round : this->in_round;
-      if (!in_round) {start_round(round); in_round = true;}
-      for (auto it = round.begin(); it != round.end(); ) {
-        auto entry = *it;
-        if (!eligible(*entry)) {
-          if (entry->registered && entry->pending && entry->type == RCL_EXECUTOR_TIMER) {
-            ++it;
-          } else {
-            it = round.erase(it);
-          }
-          continue;
+    if (!in_round) {start_round(round); in_round = true;}
+    for (auto it = round.begin(); it != round.end(); ) {
+      auto entry = *it;
+      if (!eligible(*entry)) {
+        if (entry->registered && entry->pending && entry->type == RCL_EXECUTOR_TIMER) {
+          ++it;
+        } else {
+          it = round.erase(it);
         }
-        if (!allowed(entry)) {++it; continue;}
-        round.erase(it);
-        return entry;
+        continue;
       }
-      in_round = false;
-      return nullptr;
+      if (!allowed(entry)) {++it; continue;}
+      round.erase(it);
+      return entry;
     }
-    std::shared_ptr<Entry> selected;
-    for (const auto & entry : ready) {
-      if (!eligible(*entry) || !allowed(entry)) {continue;}
-      if (policy == RCL_EXECUTOR_FIFO) {return entry;}
-      if (!selected || groups.at(entry->group).priority > groups.at(selected->group).priority) {
-        selected = entry;
-      }
-    }
-    return selected;
+    in_round = false;
+    return nullptr;
   }
 
   // A spin thread completing its own claim loops back to claim again, so it needs no wake.
@@ -574,7 +487,7 @@ struct rcl_executor_s
                if (observer || (wake &&
                group.type == RCL_EXECUTOR_MUTUALLY_EXCLUSIVE && executor->any_eligible()))
                {
-                 executor->wake(executor->lane_bit(entry->group), 1);
+                 executor->control->ring(0, 1);
                }
     });
   }
@@ -590,84 +503,15 @@ extern "C"
 {
 rcl_ret_t rcl_executor_create(rcl_executor_t ** executor)
 {
-  auto result = rcl_executor_create_with_policy(executor, RCL_EXECUTOR_FIFO);
-  if (result == RCL_RET_OK) {(*executor)->explicit_policy = false;}
-  return result;
-}
-
-rcl_ret_t rcl_executor_create_with_policy(
-  rcl_executor_t ** executor, rcl_executor_selection_policy_t policy)
-{
-  return boundary([&] {
-             if (policy != RCL_EXECUTOR_FIFO && policy != RCL_EXECUTOR_WAIT_SET &&
-             policy != RCL_EXECUTOR_PRIORITY)
-             {
-               throw std::invalid_argument("unknown selection policy");
-             }
-             auto result = std::make_unique<rcl_executor_t>();
-             result->policy = policy;
-             *executor = result.release();
-    });
-}
-
-rcl_ret_t rcl_executor_set_thread_start(
-  rcl_executor_t * executor, rcl_executor_thread_start_fn callback, void * context)
-{
-  if (executor->spinning) {RCL_SET_ERROR_MSG("executor is spinning"); return RCL_RET_ERROR;}
-  executor->thread_start = callback;
-  executor->thread_context = context;
-  return RCL_RET_OK;
-}
-
-rcl_ret_t rcl_executor_set_partitioned(rcl_executor_t * executor, bool partitioned)
-{
-  return boundary([&] {
-             std::lock_guard<std::mutex> lock(executor->mutex);
-             if (executor->spinning) {throw std::logic_error("executor is spinning");}
-             for (auto & pair : executor->groups) {
-               if (partitioned && pair.first != 0 && pair.second.type == RCL_EXECUTOR_REENTRANT) {
-                 throw std::invalid_argument("partition mode refuses Reentrant callback groups");
-               }
-             }
-             executor->partitioned = partitioned;
-             executor->control->partitioned.store(partitioned, std::memory_order_seq_cst);
-             if (partitioned && !executor->explicit_policy) {
-               executor->policy = RCL_EXECUTOR_WAIT_SET;
-             }
-    });
+  return boundary([&] {*executor = new rcl_executor_t();});
 }
 
 rcl_ret_t rcl_executor_remove_group(rcl_executor_t * executor, uint64_t group)
 {
   return boundary([&] {
              std::lock_guard<std::mutex> lock(executor->mutex);
-             auto & value = executor->groups.at(group);
-             value.enabled = false;
-             value.round.clear();
-             value.in_round = false;
+             executor->groups.at(group).enabled = false;
              executor->control->ring();
-    });
-}
-
-rcl_ret_t rcl_executor_add_source(
-  rcl_executor_t * executor, rcl_executor_work_fn dispatch, void * context,
-  uint64_t group, rcl_executor_id_t * registration)
-{
-  auto result = rcl_executor_add(executor, RCL_EXECUTOR_WORK, nullptr, context, group,
-      registration);
-  if (result != RCL_RET_OK) {return result;}
-  std::lock_guard<std::mutex> lock(executor->mutex);
-  executor->entries.at(*registration)->function = dispatch;
-  return RCL_RET_OK;
-}
-
-rcl_ret_t rcl_executor_set_group_priority(
-  rcl_executor_t * executor, uint64_t group, int32_t priority)
-{
-  return boundary([&] {
-             std::lock_guard<std::mutex> lock(executor->mutex);
-             executor->groups.at(group).priority = priority;
-             executor->control->ring(0, 1);
     });
 }
 
@@ -711,15 +555,9 @@ void rcl_executor_stop(rcl_executor_handle_t * handle) {handle->control->ring(1)
 void rcl_executor_reset(rcl_executor_t * executor)
 {
   executor->control->bell.value.fetch_and(~uint32_t(3), std::memory_order_acq_rel);
-  if (executor->policy == RCL_EXECUTOR_WAIT_SET) {
-    std::lock_guard<std::mutex> lock(executor->mutex);
-    for (auto & pair : executor->groups) {
-      pair.second.round.clear();
-      pair.second.in_round = false;
-    }
-    executor->round.clear();
-    executor->in_round = false;
-  }
+  std::lock_guard<std::mutex> lock(executor->mutex);
+  executor->round.clear();
+  executor->in_round = false;
 }
 
 rcl_ret_t rcl_executor_add_group(
@@ -727,24 +565,16 @@ rcl_ret_t rcl_executor_add_group(
 {
   return boundary([&] {
              std::lock_guard<std::mutex> lock(executor->mutex);
-             if (executor->partitioned && group != 0 && type == RCL_EXECUTOR_REENTRANT) {
-               throw std::invalid_argument("partition mode refuses Reentrant callback groups");
-             }
              auto inserted = executor->groups.emplace(group, Group{type});
              auto & value = inserted.first->second;
-             if (inserted.second) {
-               value.lane = ++executor->lane_sequence % Control::kLaneCount;
-             }
              if (!inserted.second && value.type != type) {
                if (value.enabled) {throw std::invalid_argument("group type cannot change");}
                value.type = type;
              }
              if (!value.enabled) {
                value.enabled = true;
-               ++value.generation;
                executor->control->ring();
              }
-             if (executor->partitioned && inserted.second) {executor->control->ring_bell();}
     });
 }
 
@@ -791,7 +621,6 @@ rcl_ret_t rcl_executor_add(
                    found = executor->clocks.emplace(id, std::move(manager)).first;
                  }
                  entry->clock = found->second.get();
-                 entry->clock->lanes.fetch_or(executor->lane_bit(group), std::memory_order_release);
                }
                executor->entries.emplace(entry->id, entry);
                if (entry->clock) {executor->schedule(*entry);}
@@ -857,15 +686,13 @@ rcl_ret_t rcl_executor_notify(
   rcl_executor_t * executor, rcl_executor_id_t registration, size_t count)
 {
   return boundary([&] {
-             uint32_t lanes;
              {
                std::lock_guard<std::mutex> lock(executor->mutex);
                auto found = executor->entries.find(registration);
                if (found == executor->entries.end()) {return;}
                executor->enqueue(found->second, count);
-               lanes = executor->lane_bit(found->second->group);
              }
-             executor->wake(lanes, INT_MAX);
+             executor->control->ring();
     });
 }
 
@@ -889,7 +716,7 @@ rcl_ret_t rcl_executor_post(
              entry->one_shot = true;
              executor->entries.emplace(entry->id, entry);
              executor->enqueue(entry, 1);
-             executor->wake(executor->lane_bit(group), INT_MAX);
+             executor->control->ring();
     });
 }
 
@@ -898,29 +725,18 @@ static rcl_executor_result_t wait_impl(rcl_executor_t * executor, int64_t timeou
   auto start = Steady::now();
   try {
     auto & control = *executor->control;
-    const bool lane = executor->partitioned && partition_owner == executor;
-    auto & word = lane ? control.lanes[partition_lane] : control.bell;
     for (;; ) {
-      auto bell = control.bell.value.load(std::memory_order_acquire);
-      if (bell & 1) {return RCL_EXECUTOR_STOPPED;}
-      auto seen = lane ? word.value.load(std::memory_order_acquire) : bell;
+      auto seen = control.bell.value.load(std::memory_order_acquire);
+      if (seen & 1) {return RCL_EXECUTOR_STOPPED;}
       int64_t delay;
       {
         std::lock_guard<std::mutex> lock(executor->mutex);
-        if (executor->partitioned && partition_owner == executor) {
-          auto & group = executor->groups.at(partition_group);
-          if (!group.enabled || group.generation != partition_generation) {
-            return RCL_EXECUTOR_STOPPED;
-          }
-        }
         delay = executor->timers();
         if (executor->any_eligible()) {
           return RCL_EXECUTOR_READY;
         }
       }
-      auto heard = lane ?
-        std::exchange(partition_heard, seen) :
-        control.heard.exchange(bell, std::memory_order_acq_rel);
+      auto heard = control.heard.exchange(seen, std::memory_order_acq_rel);
       if (seen != heard) {
         return RCL_EXECUTOR_INTERRUPTED;
       }
@@ -929,7 +745,7 @@ static rcl_executor_result_t wait_impl(rcl_executor_t * executor, int64_t timeou
         if (remaining <= 0) {return RCL_EXECUTOR_TIMEOUT;}
         if (delay < 0 || remaining < delay) {delay = remaining;}
       }
-      control.sleep(word, seen, delay);
+      control.sleep(control.bell, seen, delay);
     }
   } catch (const std::exception & error) {
     RCL_SET_ERROR_MSG(error.what());
@@ -1001,12 +817,10 @@ rcl_executor_result_t rcl_executor_next_excluding(
     rcl_executor_trace_claim(executor, item, entry->group, executor->trace_client);
     // Readiness wakes one thread; it passes the wake on while claimable work remains. A thread
     // not yet asleep saw this work under the lock, or sleeps only until its next timer deadline.
-    // A partition has one thread, which claims again after this item.
-    if (!executor->partitioned &&
-      executor->control->bell.sleepers.load(std::memory_order_seq_cst) &&
+    if (executor->control->bell.sleepers.load(std::memory_order_seq_cst) &&
       executor->any_eligible())
     {
-      executor->control->ring_bell(1);
+      executor->control->ring(0, 1);
     }
     return RCL_EXECUTOR_READY;
   } catch (const std::exception & error) {
@@ -1029,17 +843,7 @@ rcl_ret_t rcl_executor_spin(
   }
   auto result = boundary([&] {
         std::atomic<bool> failed{false};
-        auto run = [&](size_t index, uint64_t group, uint64_t generation, size_t lane) {
-          if (executor->partitioned) {
-            partition_owner = executor;
-            partition_group = group;
-            partition_generation = generation;
-            partition_lane = lane;
-            partition_heard = executor->control->lanes[lane].value.load(std::memory_order_acquire);
-          }
-          if (executor->thread_start) {
-            executor->thread_start(index, group, executor->thread_context);
-          }
+        auto run = [&]() {
           for (;; ) {
             auto status = rcl_executor_wait(executor, -1);
             if (status == RCL_EXECUTOR_STOPPED) {return;}
@@ -1059,68 +863,10 @@ rcl_ret_t rcl_executor_spin(
             }
           }
         };
-        if (executor->partitioned) {
-          struct Worker
-          {
-            uint64_t generation;
-            std::shared_ptr<std::atomic<bool>> finished;
-            std::thread thread;
-          };
-          std::unordered_map<uint64_t, Worker> workers;
-          size_t index = 0;
-          try {
-            while (!(executor->control->bell.value.load(std::memory_order_acquire) & 1)) {
-              auto bell = executor->control->bell.value.load(std::memory_order_acquire);
-              if (bell & 1) {break;}
-              std::vector<std::thread> removed;
-              {
-                std::lock_guard<std::mutex> lock(executor->mutex);
-                for (auto it = workers.begin(); it != workers.end(); ) {
-                  auto & group = executor->groups.at(it->first);
-                  if ((!group.enabled || group.generation != it->second.generation) &&
-                  it->second.finished->load(std::memory_order_acquire))
-                  {
-                    removed.push_back(std::move(it->second.thread));
-                    it = workers.erase(it);
-                  } else {++it;}
-                }
-                for (auto & pair : executor->groups) {
-                  if (!pair.second.enabled || workers.count(pair.first)) {continue;}
-                  auto id = pair.first;
-                  auto generation = pair.second.generation;
-                  auto lane = pair.second.lane;
-                  auto finished = std::make_shared<std::atomic<bool>>(false);
-                  auto thread_index = index++;
-                  std::thread thread([&, finished, thread_index, id, generation, lane] {
-                    run(thread_index, id, generation, lane);
-                    finished->store(true, std::memory_order_release);
-                    executor->control->ring_bell();
-                    });
-                  workers.emplace(id, Worker{generation, finished, std::move(thread)});
-                }
-              }
-              for (auto & thread : removed) {
-                thread.join();
-              }
-              executor->control->sleep(executor->control->bell, bell, -1);
-            }
-          } catch (...) {
-            executor->control->ring(1);
-            for (auto & pair : workers) {
-              pair.second.thread.join();
-            }
-            throw;
-          }
-          for (auto & pair : workers) {
-            pair.second.thread.join();
-          }
-          if (failed) {throw std::runtime_error("executor worker failed");}
-          return;
-        }
         std::vector<std::thread> workers;
         try {
           for (size_t i = 1; i < std::max<size_t>(threads, 1); ++i) {
-            workers.emplace_back(run, i, 0, 0, 0);
+            workers.emplace_back(run);
           }
         } catch (...) {
           executor->control->ring(1);
@@ -1129,7 +875,7 @@ rcl_ret_t rcl_executor_spin(
           }
           throw;
         }
-        run(0, 0, 0, 0);
+        run();
         for (auto & worker : workers) {
           worker.join();
         }

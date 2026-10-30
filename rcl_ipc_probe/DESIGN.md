@@ -63,10 +63,10 @@ below. These are historical proposals, not merged APIs.
   identifying an IPC publisher. Filtering only by a currently registered publisher
   is also insufficient during route changes.
 * `rcl_executor/include/rcl_executor/executor.h` and `src/executor.cpp`:
-  `add_source` registers a persistent external WORK item, `notify` adds readiness
-  credits, `next` claims a callback group, and `complete` releases that claim.
-  Removal cancels queued work; already claimed work must finish. The source API is
-  sufficient for the prototype. No new waker thread or DDS notification topic is needed.
+  `rcl_executor_add` with `RCL_EXECUTOR_WORK` registers a persistent external item,
+  `notify` adds readiness credits, `next` claims a callback group, and `complete`
+  releases that claim. Removal cancels queued work; already claimed work must finish.
+  This is sufficient for the prototype. No new waker thread or DDS notification topic is needed.
 * An earlier shared-memory lane in rcl, since removed from this fork: flat frames,
   segment epochs, external ownership and executor notifications are useful
   experience, but this IPC design uses ordinary pointers inside a process. Do not
@@ -296,7 +296,7 @@ because one second elapsed. Serialized/typed takes consume the same cursor.
 The broker owns queues; the executor owns scheduling and callback-group claims.
 Publication only enqueues and notifies. It never invokes a user's subscription
 callback inline. A language adapter registers the subscription's external source
-with `rcl_executor_add_source`, and the queue calls `rcl_executor_notify` on becoming
+as an `RCL_EXECUTOR_WORK` entity, and the queue calls `rcl_executor_notify` on becoming
 ready. Dispatch takes one sample, converts if needed, runs the language callback,
 then completes its token; Python coroutine callbacks complete only when their
 existing semantics allow the callback group to be released.
@@ -309,7 +309,7 @@ Do not combine an unbounded credit count with a depth-limited queue.
 
 Keep registration state alive through in-flight notifier/dispatch calls; remove
 before freeing language callback storage. The queue must not call executor code
-while holding its mutex. Preserve callback group exclusion, priorities and fairness
+while holding its mutex. Preserve callback group exclusion and fairness
 through the common scheduler, not through per-language worker threads.
 
 For legacy `rcl_wait`, add an internal guard condition and pre-wait queue readiness
@@ -499,7 +499,7 @@ one copy. New code uses `rcl/intra_process.h`.
 | Suppression | Typed, serialized, sequence and loaned take all consume the same eligibility ledger; delay RMW delivery across activate/deactivate; history/replay duplicates; endpoint-address reuse; backend identities which differ from public GIDs. Trace that covered readers do no deserialize work. |
 | Ordering | Monotonic per-writer sequence across both route cutovers, remote join/leave, delayed reliable deliveries, best-effort loss retirement, history eviction and transient replay. No assertion of cross-writer wall-clock order. |
 | QoS | Both reliability modes, incompatible pair, KEEP_LAST depths per reader/writer, KEEP_ALL byte/sample limits and timeouts, transient-local late join/replay, lifespan/deadline/liveliness events, wait_for_all_acked, combined queue capacity and blocked publication in exclusive groups. |
-| Executor | Publish before wait, publish during sleep, overwrite while ready, take/disarm/publish race, multi-thread claims, group exclusion/priorities, coroutine completion, remove while callback claimed, callback reentrancy, shutdown, legacy wait-set and event executor parity. |
+| Executor | Publish before wait, publish during sleep, overwrite while ready, take/disarm/publish race, multi-thread claims, group exclusion, coroutine completion, remove while callback claimed, callback reentrancy, shutdown, legacy wait-set and event executor parity. |
 | Services | Multiple clients, deferred and out-of-order responses, cancellation/timeouts, service removal/recreation, local plus remote services, remote client to local server, request executed once despite errors; actions parameter services as integration cases. |
 | ABI | `nm -D --defined-only` before/after, sizeof/alignof/offsetof existing public handles/options and representative C++ classes, run old compiled baseline against new rcl; add only new symbols. |
 | Performance | Reproduce unmodified path first; alternate baseline and changed builds, same environment and payload checks, copy counters reset after warmup, end-to-end and native-hop timing separately, timing on CPU cores reserved for measurement, payload sizes, fanout/mixed readers, allocations and retained bytes. |

@@ -660,12 +660,16 @@ TEST_F(BrokerTest, CommonExecutorBacklogAndDepthCredits)
   for (uint32_t n = 2; n <= 4; ++n) {
     EXPECT_EQ(RCL_EXECUTOR_READY, rcl_executor_wait(executor, 1000000000));
     rcl_executor_item_t item{};
-    ASSERT_EQ(RCL_EXECUTOR_READY, rcl_executor_next(executor, &item));
+    auto claimed = rcl_executor_next(executor, &item);
+    // The end of a selection round; the next claim starts a new one.
+    if (claimed == RCL_EXECUTOR_TIMEOUT) {claimed = rcl_executor_next(executor, &item);}
+    ASSERT_EQ(RCL_EXECUTOR_READY, claimed);
     ASSERT_EQ(0, rcl_take(&subscription, result, nullptr, nullptr));
     EXPECT_EQ(n, result->height);
     EXPECT_EQ(0, rcl_executor_complete(executor, item.token));
   }
   rcl_executor_item_t item{};
+  EXPECT_EQ(RCL_EXECUTOR_TIMEOUT, rcl_executor_next(executor, &item));
   EXPECT_EQ(RCL_EXECUTOR_TIMEOUT, rcl_executor_next(executor, &item));
   EXPECT_EQ(0, rcl_executor_remove(executor, id));
   rcl_executor_destroy(executor);

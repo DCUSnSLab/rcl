@@ -11,7 +11,6 @@
 #ifndef RCL_EXECUTOR__EXECUTOR_H_
 #define RCL_EXECUTOR__EXECUTOR_H_
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <rcl/timer.h>
@@ -54,19 +53,6 @@ typedef enum rcl_executor_entity_type_e
   RCL_EXECUTOR_WAITABLE
 } rcl_executor_entity_type_t;
 
-typedef enum rcl_executor_selection_policy_e
-{
-  RCL_EXECUTOR_FIFO,
-  // One readiness snapshot per round, one take per entity, in wait-set slot order:
-  // timers, subscriptions, services, clients, then waitables (event/guard/work/observer).
-  // New readiness, including timers becoming due mid-round, waits for the next round.
-  // Busy exclusive groups are omitted from new rounds; within a round their timers
-  // remain, while other entities are consumed and skipped. Exhaustion starts a new round.
-  RCL_EXECUTOR_WAIT_SET,
-  // Highest group priority first (default zero); FIFO among equal priorities.
-  RCL_EXECUTOR_PRIORITY
-} rcl_executor_selection_policy_t;
-
 typedef enum rcl_executor_result_e
 {
   RCL_EXECUTOR_READY,
@@ -77,24 +63,6 @@ typedef enum rcl_executor_result_e
 } rcl_executor_result_t;
 
 typedef void (*rcl_executor_work_fn)(void * context);
-typedef void (*rcl_executor_thread_start_fn)(size_t index, uint64_t group, void * context);
-
-// Configure before spinning. Group zero identifies an unpartitioned or internal worker.
-// Without partitions, index zero is the thread that called rcl_executor_spin(), so attributes
-// the callback sets on it remain after spin returns. Partition mode calls it only on the
-// threads it creates.
-RCL_EXECUTOR_PUBLIC
-rcl_ret_t rcl_executor_set_thread_start(
-  rcl_executor_t * executor, rcl_executor_thread_start_fn callback, void * context);
-RCL_EXECUTOR_PUBLIC
-rcl_ret_t rcl_executor_set_partitioned(rcl_executor_t * executor, bool partitioned);
-RCL_EXECUTOR_PUBLIC
-rcl_ret_t rcl_executor_remove_group(rcl_executor_t * executor, uint64_t group);
-// Removal cancels pending notifications; an already claimed dispatch still completes.
-RCL_EXECUTOR_PUBLIC
-rcl_ret_t rcl_executor_add_source(
-  rcl_executor_t * executor, rcl_executor_work_fn dispatch, void * context,
-  uint64_t group, rcl_executor_id_t * registration);
 
 typedef struct rcl_executor_item_s
 {
@@ -110,14 +78,14 @@ typedef struct rcl_executor_item_s
 
 typedef void (*rcl_executor_dispatch_fn)(const rcl_executor_item_t * item, void * context);
 
+// Selection follows the rclcpp wait set: one readiness snapshot per round, one take per entity,
+// in wait-set slot order: timers, subscriptions, services, clients, then waitables
+// (event/guard/work/observer). New readiness, including timers becoming due mid-round, waits
+// for the next round. Busy exclusive groups are omitted from new rounds; within a round their
+// timers remain, while other entities are consumed and skipped. When a round is exhausted,
+// rcl_executor_next() returns RCL_EXECUTOR_TIMEOUT and the next call starts a new round.
 RCL_EXECUTOR_PUBLIC
 rcl_ret_t rcl_executor_create(rcl_executor_t ** executor);
-RCL_EXECUTOR_PUBLIC
-rcl_ret_t rcl_executor_create_with_policy(
-  rcl_executor_t ** executor, rcl_executor_selection_policy_t policy);
-RCL_EXECUTOR_PUBLIC
-rcl_ret_t rcl_executor_set_group_priority(
-  rcl_executor_t * executor, uint64_t group, int32_t priority);
 // Clients supply their entity collection slot ordinal; defaults to registration order.
 RCL_EXECUTOR_PUBLIC
 rcl_ret_t rcl_executor_set_order(
@@ -144,6 +112,9 @@ void rcl_executor_reset(rcl_executor_t * executor);
 RCL_EXECUTOR_PUBLIC
 rcl_ret_t rcl_executor_add_group(
   rcl_executor_t * executor, uint64_t group, rcl_executor_group_type_t type);
+// The group's entities are no longer selected; an already claimed item still completes.
+RCL_EXECUTOR_PUBLIC
+rcl_ret_t rcl_executor_remove_group(rcl_executor_t * executor, uint64_t group);
 
 // Entities and their clocks must remain valid until removal finishes; contexts until completion.
 // Registration owns the entity's readiness/reset callback slot. Group zero is reentrant.

@@ -53,7 +53,6 @@ void notify([[maybe_unused]] void * user_data)
 {
   check(rcl_executor_notify(executor, registration, 1));
 }
-void dispatch(void *) {}
 #endif
 }  // namespace
 
@@ -79,7 +78,7 @@ int wp4_init()
     check(rcl_subscription_init(&subscription, &node, support, "/wp4_image", &sub_options));
     check(rcl_executor_create(&executor));
 #ifdef WP4_IPC
-    check(rcl_executor_add_source(executor, dispatch, nullptr, 0, &registration));
+    check(rcl_executor_add(executor, RCL_EXECUTOR_WORK, nullptr, nullptr, 0, &registration));
     check(rcl_ipc_prototype_create(
         &publisher, &subscription, release_image, notify, nullptr, &queue));
 #else
@@ -126,7 +125,10 @@ void * wp4_take()
     result = rcl_executor_wait(executor, 2000000000);
   } while (result == RCL_EXECUTOR_INTERRUPTED);
   if (result != RCL_EXECUTOR_READY) {return nullptr;}
-  if (rcl_executor_next(executor, &item) != RCL_EXECUTOR_READY) {return nullptr;}
+  result = rcl_executor_next(executor, &item);
+  // The end of a selection round; the next claim starts a new one.
+  if (result == RCL_EXECUTOR_TIMEOUT) {result = rcl_executor_next(executor, &item);}
+  if (result != RCL_EXECUTOR_READY) {return nullptr;}
   token = item.token;
 #ifdef WP4_IPC
   received = static_cast<sensor_msgs__msg__Image *>(rcl_ipc_prototype_take(queue));

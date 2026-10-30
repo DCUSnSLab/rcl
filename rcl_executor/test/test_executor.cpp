@@ -11,21 +11,13 @@
 #include <rcl/rcl.h>
 #include <rcl/error_handling.h>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
-#include <future>
-#include <memory>
 #include <thread>
 #include <mutex>
-#include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
-#ifdef __linux__
-#include <sys/syscall.h>
-#include <unistd.h>
-#include <fstream>
-#endif
 
 class Core : public ::testing::Test
 {
@@ -51,29 +43,6 @@ protected:
   }
 };
 
-TEST_F(Core, group_claim_is_deferred_and_counts_rotate)
-{
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_group(executor, 1, RCL_EXECUTOR_MUTUALLY_EXCLUSIVE));
-  auto a = add(1), b = add(1), c = add();
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, a, 2));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, b, 1));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, c, 1));
-  rcl_executor_item_t first{}, second{}, third{};
-  ASSERT_EQ(RCL_EXECUTOR_READY, rcl_executor_next(executor, &first));
-  EXPECT_EQ(a, first.registration);
-  ASSERT_EQ(RCL_EXECUTOR_READY, rcl_executor_next(executor, &second));
-  EXPECT_EQ(c, second.registration);
-  EXPECT_EQ(RCL_EXECUTOR_TIMEOUT, rcl_executor_next(executor, &third));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_complete(executor, first.token));
-  ASSERT_EQ(RCL_EXECUTOR_READY, rcl_executor_next(executor, &third));
-  EXPECT_EQ(b, third.registration);
-  EXPECT_EQ(RCL_RET_OK, rcl_executor_complete(executor, second.token));
-  EXPECT_EQ(RCL_RET_OK, rcl_executor_complete(executor, third.token));
-  ASSERT_EQ(RCL_EXECUTOR_READY, rcl_executor_next(executor, &first));
-  EXPECT_EQ(a, first.registration);
-  EXPECT_EQ(RCL_RET_OK, rcl_executor_complete(executor, first.token));
-}
-
 // Clients key groups by address, so a removed group's key returns as a new group of another type.
 TEST_F(Core, removed_group_key_is_reused_with_another_type)
 {
@@ -88,6 +57,8 @@ TEST_F(Core, removed_group_key_is_reused_with_another_type)
   ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, a, 2));
   rcl_executor_item_t first{}, second{};
   ASSERT_EQ(RCL_EXECUTOR_READY, rcl_executor_next(executor, &first));
+  // One take per entity and round; the next round claims it again while the first runs.
+  ASSERT_EQ(RCL_EXECUTOR_TIMEOUT, rcl_executor_next(executor, &second));
   ASSERT_EQ(RCL_EXECUTOR_READY, rcl_executor_next(executor, &second));
   EXPECT_EQ(RCL_RET_OK, rcl_executor_complete(executor, first.token));
   EXPECT_EQ(RCL_RET_OK, rcl_executor_complete(executor, second.token));
@@ -242,37 +213,10 @@ TEST_F(Core, equivalent_clock_handles_do_not_multiply_deadline_queries)
   EXPECT_EQ(RCL_RET_OK, rcl_init_options_fini(&options));
 }
 
-TEST(CorePolicy, priority_drains_highest_and_rotates_equal_priorities)
+TEST(CoreRound, wait_set_round_defers_arrivals_and_takes_one_per_entity)
 {
   rcl_executor_t * executor;
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_create_with_policy(&executor, RCL_EXECUTOR_PRIORITY));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_group(executor, 1, RCL_EXECUTOR_REENTRANT));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_group(executor, 2, RCL_EXECUTOR_REENTRANT));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_set_group_priority(executor, 1, -5));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_set_group_priority(executor, 2, 10));
-  uint64_t low, high, equal;
-  ASSERT_EQ(RCL_RET_OK,
-    rcl_executor_add(executor, RCL_EXECUTOR_WORK, nullptr, nullptr, 1, &low));
-  ASSERT_EQ(RCL_RET_OK,
-    rcl_executor_add(executor, RCL_EXECUTOR_WORK, nullptr, nullptr, 2, &high));
-  ASSERT_EQ(RCL_RET_OK,
-    rcl_executor_add(executor, RCL_EXECUTOR_WORK, nullptr, nullptr, 2, &equal));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, low, 3));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, high, 3));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, equal, 2));
-  for (auto expected : {high, equal, high, equal, high, low, low, low}) {
-    rcl_executor_item_t item;
-    ASSERT_EQ(RCL_EXECUTOR_READY, rcl_executor_next(executor, &item));
-    EXPECT_EQ(expected, item.registration);
-    ASSERT_EQ(RCL_RET_OK, rcl_executor_complete(executor, item.token));
-  }
-  rcl_executor_destroy(executor);
-}
-
-TEST(CorePolicy, wait_set_round_defers_arrivals_and_takes_one_per_entity)
-{
-  rcl_executor_t * executor;
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_create_with_policy(&executor, RCL_EXECUTOR_WAIT_SET));
+  ASSERT_EQ(RCL_RET_OK, rcl_executor_create(&executor));
   uint64_t first, second, late;
   ASSERT_EQ(RCL_RET_OK,
     rcl_executor_add(executor, RCL_EXECUTOR_WORK, nullptr, nullptr, 0, &first));
@@ -300,10 +244,10 @@ TEST(CorePolicy, wait_set_round_defers_arrivals_and_takes_one_per_entity)
   rcl_executor_destroy(executor);
 }
 
-TEST(CorePolicy, wait_set_skips_busy_groups_without_losing_their_backlog)
+TEST(CoreRound, wait_set_skips_busy_groups_without_losing_their_backlog)
 {
   rcl_executor_t * executor;
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_create_with_policy(&executor, RCL_EXECUTOR_WAIT_SET));
+  ASSERT_EQ(RCL_RET_OK, rcl_executor_create(&executor));
   ASSERT_EQ(RCL_RET_OK, rcl_executor_add_group(executor, 1, RCL_EXECUTOR_MUTUALLY_EXCLUSIVE));
   uint64_t first, skipped, other;
   ASSERT_EQ(RCL_RET_OK,
@@ -330,144 +274,17 @@ TEST(CorePolicy, wait_set_skips_busy_groups_without_losing_their_backlog)
   rcl_executor_destroy(executor);
 }
 
-TEST_F(Core, thread_start_runs_once_on_each_dispatch_thread)
+TEST_F(Core, pending_removal_and_late_notification_are_safe)
 {
-  struct State
-  {
-    std::mutex mutex;
-    std::unordered_map<std::thread::id, size_t> starts;
-    std::unordered_set<size_t> indices;
-    std::atomic<size_t> calls{0};
-    rcl_executor_handle_t * handle;
-  } state;
-  state.handle = handle;
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_set_thread_start(executor,
-    [](size_t index, uint64_t group, void * data) {
-      auto & s = *static_cast<State *>(data);
-      std::lock_guard<std::mutex> lock(s.mutex);
-      EXPECT_EQ(0u, group);
-      ++s.starts[std::this_thread::get_id()];
-      EXPECT_TRUE(s.indices.insert(index).second);
-    }, &state));
-  for (int i = 0; i < 100; ++i) {
-    ASSERT_EQ(RCL_RET_OK, rcl_executor_post(executor, [](void * data) {
-        auto & s = *static_cast<State *>(data);
-        {
-          std::lock_guard<std::mutex> lock(s.mutex);
-          EXPECT_EQ(1u, s.starts.at(std::this_thread::get_id()));
-        }
-        if (++s.calls == 100) {rcl_executor_stop(s.handle);}
-      }, &state, 0));
-  }
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_spin(executor, 3, nullptr, nullptr));
-  EXPECT_EQ(3u, state.starts.size());
-  EXPECT_EQ(3u, state.indices.size());
-}
-
-TEST_F(Core, external_pending_removal_and_late_notification_are_safe)
-{
-  int calls = 0;
-  uint64_t source;
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_source(executor,
-    [](void * data) {++*static_cast<int *>(data);}, &calls, 0, &source));
+  auto source = add();
   ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, source, 2));
   rcl_executor_item_t item;
   ASSERT_EQ(RCL_EXECUTOR_READY, rcl_executor_next(executor, &item));
   ASSERT_EQ(RCL_RET_OK, rcl_executor_remove(executor, source));
   ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, source, 1));
-  item.function(item.context);
-  EXPECT_EQ(1, calls);
   EXPECT_EQ(RCL_RET_OK, rcl_executor_complete(executor, item.token));
   EXPECT_EQ(RCL_EXECUTOR_TIMEOUT, rcl_executor_next(executor, &item));
-}
-
-TEST_F(Core, partition_refuses_reentrant_groups)
-{
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_set_partitioned(executor, true));
-  auto source = add();
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, source, 1));
-  rcl_executor_item_t item;
   EXPECT_EQ(RCL_EXECUTOR_TIMEOUT, rcl_executor_next(executor, &item));
-  EXPECT_NE(RCL_RET_OK, rcl_executor_add_group(executor, 1, RCL_EXECUTOR_REENTRANT));
-  EXPECT_NE(std::string::npos, std::string(rcl_get_error_string().str).find("Reentrant"));
-  rcl_reset_error();
-}
-
-TEST_F(Core, removed_partition_exits_without_delaying_new_groups)
-{
-  using namespace std::chrono_literals;
-  struct Exit
-  {
-    std::promise<void> * ended;
-    ~Exit() {if (ended) {ended->set_value();}}
-  };
-  struct State
-  {
-    std::promise<void> entered, release, ended, added;
-    std::shared_future<void> released = release.get_future().share();
-  } state;
-  auto entered = state.entered.get_future();
-  auto ended = state.ended.get_future();
-  auto added = state.added.get_future();
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_set_partitioned(executor, true));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_set_thread_start(executor,
-    [](size_t, uint64_t group, void * data) {
-      thread_local std::unique_ptr<Exit> exit;
-      if (group == 1) {
-        exit = std::make_unique<Exit>(Exit{nullptr});
-        exit->ended = &static_cast<State *>(data)->ended;
-      }
-    }, &state));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_group(executor, 1, RCL_EXECUTOR_MUTUALLY_EXCLUSIVE));
-  uint64_t first;
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_source(executor, [](void * data) {
-      auto & s = *static_cast<State *>(data);
-      s.entered.set_value();
-      s.released.wait();
-    }, &state, 1, &first));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, first, 1));
-  std::thread spin([&] {EXPECT_EQ(RCL_RET_OK, rcl_executor_spin(executor, 1, nullptr, nullptr));});
-  EXPECT_EQ(std::future_status::ready, entered.wait_for(1s));
-  EXPECT_EQ(RCL_RET_OK, rcl_executor_remove(executor, first));
-  EXPECT_EQ(RCL_RET_OK, rcl_executor_remove_group(executor, 1));
-  EXPECT_EQ(RCL_RET_OK, rcl_executor_add_group(executor, 2, RCL_EXECUTOR_MUTUALLY_EXCLUSIVE));
-  uint64_t second;
-  EXPECT_EQ(RCL_RET_OK, rcl_executor_add_source(executor,
-    [](void * data) {static_cast<State *>(data)->added.set_value();}, &state, 2, &second));
-  EXPECT_EQ(RCL_RET_OK, rcl_executor_notify(executor, second, 1));
-  EXPECT_EQ(std::future_status::ready, added.wait_for(100ms));
-  state.release.set_value();
-  EXPECT_EQ(std::future_status::ready, ended.wait_for(1s));
-  rcl_executor_stop(handle);
-  spin.join();
-}
-
-TEST_F(Core, partition_defaults_to_wait_set_order)
-{
-  struct State
-  {
-    rcl_executor_handle_t * handle;
-    std::vector<int> sequence;
-  } state{handle, {}};
-  struct Source
-  {
-    State * state;
-    int value;
-  } first{&state, 0}, second{&state, 1};
-  auto dispatch = [](void * data) {
-      auto & source = *static_cast<Source *>(data);
-      source.state->sequence.push_back(source.value);
-      if (source.state->sequence.size() == 2) {rcl_executor_stop(source.state->handle);}
-    };
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_set_partitioned(executor, true));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_group(executor, 1, RCL_EXECUTOR_MUTUALLY_EXCLUSIVE));
-  uint64_t a, b;
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_source(executor, dispatch, &first, 1, &a));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_source(executor, dispatch, &second, 1, &b));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, b, 1));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, a, 1));
-  EXPECT_EQ(RCL_RET_OK, rcl_executor_spin(executor, 1, nullptr, nullptr));
-  EXPECT_EQ((std::vector<int>{0, 1}), state.sequence);
 }
 
 TEST_F(Core, timer_created_while_spinning_follows_a_backward_jump)
@@ -542,66 +359,3 @@ TEST_F(Core, timer_created_while_spinning_follows_a_backward_jump)
   EXPECT_EQ(RCL_RET_OK, rcl_context_fini(&context));
   EXPECT_EQ(RCL_RET_OK, rcl_init_options_fini(&options));
 }
-
-#ifdef __linux__
-namespace
-{
-int64_t voluntary_switches(pid_t tid)
-{
-  std::ifstream status("/proc/self/task/" + std::to_string(tid) + "/status");
-  std::string line;
-  while (std::getline(status, line)) {
-    if (line.rfind("voluntary_ctxt_switches:", 0) == 0) {return std::stol(line.substr(24));}
-  }
-  return -1;
-}
-}  // namespace
-
-TEST_F(Core, partition_notification_wakes_only_its_group)
-{
-  using namespace std::chrono_literals;
-  struct State
-  {
-    std::mutex mutex;
-    std::unordered_map<uint64_t, pid_t> threads;
-    std::atomic<int> calls{0};
-  } state;
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_set_partitioned(executor, true));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_set_thread_start(executor,
-    [](size_t, uint64_t group, void * data) {
-      auto & s = *static_cast<State *>(data);
-      std::lock_guard<std::mutex> lock(s.mutex);
-      s.threads[group] = static_cast<pid_t>(syscall(SYS_gettid));
-    }, &state));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_group(executor, 1, RCL_EXECUTOR_MUTUALLY_EXCLUSIVE));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_group(executor, 2, RCL_EXECUTOR_MUTUALLY_EXCLUSIVE));
-  uint64_t busy, idle;
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_source(executor,
-    [](void * data) {++static_cast<State *>(data)->calls;}, &state, 1, &busy));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_source(executor, [](void *) {}, nullptr, 2, &idle));
-  std::thread spin([&] {EXPECT_EQ(RCL_RET_OK, rcl_executor_spin(executor, 1, nullptr, nullptr));});
-  for (auto deadline = std::chrono::steady_clock::now() + 2s;
-    std::chrono::steady_clock::now() < deadline; std::this_thread::sleep_for(1ms))
-  {
-    std::lock_guard<std::mutex> lock(state.mutex);
-    if (state.threads.size() == 3) {break;}
-  }
-  std::this_thread::sleep_for(50ms);
-  pid_t idle_thread;
-  {
-    std::lock_guard<std::mutex> lock(state.mutex);
-    ASSERT_EQ(3u, state.threads.size());
-    idle_thread = state.threads.at(2);
-  }
-  const int64_t before = voluntary_switches(idle_thread);
-  const int notifications = 2000;
-  for (int i = 0; i < notifications; ++i) {
-    ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, busy, 1));
-    while (state.calls.load() <= i) {std::this_thread::yield();}
-  }
-  const int64_t woken = voluntary_switches(idle_thread) - before;
-  rcl_executor_stop(handle);
-  spin.join();
-  EXPECT_LT(woken, notifications / 20);
-}
-#endif

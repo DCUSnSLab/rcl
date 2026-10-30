@@ -30,7 +30,6 @@ void release_image(void * message)
   sensor_msgs__msg__Image__destroy(static_cast<sensor_msgs__msg__Image *>(message));
 }
 void ready(void * count) {++*static_cast<size_t *>(count);}
-void dispatch(void *) {}
 rcl_executor_result_t wait(rcl_executor_t * executor, int64_t timeout)
 {
   rcl_executor_result_t result;
@@ -202,8 +201,8 @@ TEST_F(IPC, NotifySleepingExecutorAndRearm)
     rcl_executor_id_t id;
   } state{};
   ASSERT_EQ(RCL_RET_OK, rcl_executor_create(&state.executor));
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_source(
-      state.executor, dispatch, nullptr, 0, &state.id));
+  ASSERT_EQ(RCL_RET_OK, rcl_executor_add(
+      state.executor, RCL_EXECUTOR_WORK, nullptr, nullptr, 0, &state.id));
   auto notify = [](void * data) {
       auto value = static_cast<State *>(data);
       EXPECT_EQ(RCL_RET_OK, rcl_executor_notify(value->executor, value->id, 1));
@@ -218,7 +217,10 @@ TEST_F(IPC, NotifySleepingExecutorAndRearm)
     EXPECT_EQ(RCL_EXECUTOR_READY, wait(state.executor, 2000000000));
     producer.join();
     rcl_executor_item_t item{};
-    ASSERT_EQ(RCL_EXECUTOR_READY, rcl_executor_next(state.executor, &item));
+    auto claimed = rcl_executor_next(state.executor, &item);
+    // The end of a selection round; the next claim starts a new one.
+    if (claimed == RCL_EXECUTOR_TIMEOUT) {claimed = rcl_executor_next(state.executor, &item);}
+    ASSERT_EQ(RCL_EXECUTOR_READY, claimed);
     EXPECT_EQ(state.id, item.registration);
     auto message = rcl_ipc_prototype_take(queue);
     ASSERT_NE(nullptr, message);
