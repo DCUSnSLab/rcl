@@ -33,7 +33,7 @@
 #include "rmw/serialized_message.h"
 #include "rmw/rmw.h"
 #include "rosidl_runtime_c/string_functions.h"
-#include "../rcl/test/mocking_utils/patch.hpp"
+#include "../../rcl/test/mocking_utils/patch.hpp"
 
 namespace
 {

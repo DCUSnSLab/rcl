@@ -115,6 +115,11 @@ ament_add_gtest_executable(test_publisher
 target_include_directories(test_publisher PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/rcl/)
 target_link_libraries(test_publisher ${PROJECT_NAME} mimick osrf_testing_tools_cpp::memory_tools ${test_msgs_TARGETS})
 
+ament_add_gtest_executable(test_intra_process_services
+  rcl/test_intra_process_services.cpp
+)
+target_link_libraries(test_intra_process_services ${PROJECT_NAME} ${test_msgs_TARGETS})
+
 ament_add_gtest_executable(test_publisher_wait_all_ack
   rcl/test_publisher_wait_all_ack.cpp
 )
@@ -264,6 +269,14 @@ function(test_target)
     TEST_NAME test_publisher${target_suffix}
     ENV ${rmw_implementation_env_var}
   )
+
+  # Only rmw_zenoh_cpp implements the broker hooks of rmw.
+  if(rmw_implementation STREQUAL "rmw_zenoh_cpp")
+    ament_add_gtest_test(test_intra_process_services
+      TEST_NAME test_intra_process_services${target_suffix}
+      ENV ${rmw_implementation_env_var}
+    )
+  endif()
 
   ament_add_gtest_test(test_publisher_wait_all_ack
     TEST_NAME test_publisher_wait_all_ack${target_suffix}
