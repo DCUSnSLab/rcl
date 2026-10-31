@@ -37,7 +37,6 @@ extern "C"
 
 #include "./common.h"
 #include "./subscription_impl.h"
-#include "./intra_process_internal.h"
 
 
 rcl_subscription_t
@@ -100,7 +99,6 @@ rcl_subscription_init(
     1, sizeof(rcl_subscription_impl_t), allocator->state);
   RCL_CHECK_FOR_NULL_WITH_MSG(
     subscription->impl, "allocating memory failed", ret = RCL_RET_BAD_ALLOC; goto cleanup);
-  subscription->impl->context = node->context;
   // Fill out the implemenation struct.
   // rmw_handle
   // TODO(wjwwood): pass allocator once supported in rmw api.
@@ -137,7 +135,6 @@ rcl_subscription_init(
     goto fail;
   }
   subscription->impl->type_hash = *type_support->get_type_hash_func(type_support);
-  rcl_ipc_subscription_init(subscription, type_support);
 
   RCUTILS_LOG_DEBUG_NAMED(ROS_PACKAGE_NAME, "Subscription initialized");
   ret = RCL_RET_OK;
@@ -153,7 +150,6 @@ rcl_subscription_init(
 fail:
   if (subscription->impl) {
     if (subscription->impl->rmw_handle) {
-      rcl_subscription_disable_ipc(subscription);
       rmw_ret_t rmw_fail_ret = rmw_destroy_subscription(
         rcl_node_get_rmw_handle(node), subscription->impl->rmw_handle);
       if (RMW_RET_OK != rmw_fail_ret) {
@@ -202,7 +198,6 @@ rcl_subscription_fini(rcl_subscription_t * subscription, rcl_node_t * node)
     if (!rmw_node) {
       return RCL_RET_INVALID_ARGUMENT;
     }
-    rcl_subscription_disable_ipc(subscription);
     rmw_ret_t ret =
       rmw_destroy_subscription(rmw_node, subscription->impl->rmw_handle);
     if (ret != RMW_RET_OK) {
@@ -564,10 +559,6 @@ rcl_take(
   rmw_message_info_t dummy_message_info;
   rmw_message_info_t * message_info_local = message_info ? message_info : &dummy_message_info;
   *message_info_local = rmw_get_zero_initialized_message_info();
-  if (rcl_subscription_is_ipc_enabled(subscription)) {
-    rcl_ret_t local = rcl_ipc_take_copy(subscription, ros_message, message_info_local);
-    if (local != RCL_RET_SUBSCRIPTION_TAKE_FAILED) {return local;}
-  }
   // Call rmw_take_with_info.
   bool taken = false;
   rmw_ret_t ret = rmw_take_with_info(
@@ -616,33 +607,13 @@ rcl_take_sequence(
   message_info_sequence->size = 0u;
 
   size_t taken = 0u;
-  if (rcl_subscription_is_ipc_enabled(subscription)) {
-    for (; taken < count; ++taken) {
-      message_info_sequence->data[taken] = rmw_get_zero_initialized_message_info();
-      rcl_ret_t local = rcl_ipc_take_copy(
-        subscription, message_sequence->data[taken], &message_info_sequence->data[taken]);
-      if (RCL_RET_SUBSCRIPTION_TAKE_FAILED == local) {break;}
-      if (RCL_RET_OK != local) {return local;}
-    }
+  rmw_ret_t ret = rmw_take_sequence(
+    subscription->impl->rmw_handle, count, message_sequence, message_info_sequence, &taken,
+    allocation);
+  if (ret != RMW_RET_OK) {
+    RCL_SET_ERROR_MSG(rmw_get_error_string().str);
+    return rcl_convert_rmw_ret_to_rcl_ret(ret);
   }
-  if (taken < count) {
-    rmw_message_sequence_t rest = *message_sequence;
-    rest.data += taken;
-    rest.capacity -= taken;
-    rmw_message_info_sequence_t rest_info = *message_info_sequence;
-    rest_info.data += taken;
-    rest_info.capacity -= taken;
-    size_t rest_taken = 0u;
-    rmw_ret_t ret = rmw_take_sequence(
-      subscription->impl->rmw_handle, count - taken, &rest, &rest_info, &rest_taken, allocation);
-    if (ret != RMW_RET_OK) {
-      RCL_SET_ERROR_MSG(rmw_get_error_string().str);
-      return rcl_convert_rmw_ret_to_rcl_ret(ret);
-    }
-    taken += rest_taken;
-  }
-  message_sequence->size = taken;
-  message_info_sequence->size = taken;
   RCUTILS_LOG_DEBUG_NAMED(
     ROS_PACKAGE_NAME, "Subscription took %zu messages", taken);
   if (0u == taken) {
@@ -665,10 +636,6 @@ rcl_take_serialized_message(
   }
   RCL_CHECK_ARGUMENT_FOR_NULL(serialized_message, RCL_RET_INVALID_ARGUMENT);
   // If message_info is NULL, use a place holder which can be discarded.
-  if (subscription->impl->ipc) {
-    return rcl_ipc_take_serialized_copy(subscription, serialized_message, message_info);
-  }
-
   rmw_message_info_t dummy_message_info;
   rmw_message_info_t * message_info_local = message_info ? message_info : &dummy_message_info;
   *message_info_local = rmw_get_zero_initialized_message_info();
@@ -848,8 +815,7 @@ rcl_subscription_can_loan_messages(const rcl_subscription_t * subscription)
     return false;  // error message already set
   }
 
-  // Broker deliveries retain immutable owners rather than mutable middleware loans.
-  if (subscription->impl->ipc || subscription->impl->options.disable_loaned_message) {
+  if (subscription->impl->options.disable_loaned_message) {
     return false;
   }
 

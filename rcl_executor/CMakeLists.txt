@@ -30,13 +30,5 @@ if(BUILD_TESTING)
   target_compile_definitions(test_trace PRIVATE RCL_EXECUTOR_BUILDING_LIBRARY)
   target_include_directories(test_trace PRIVATE include)
   target_link_libraries(test_trace rcl::rcl Threads::Threads)
-  # Broker tests that drive the executor; they patch rmw functions of rcl with mimick.
-  find_package(mimick_vendor REQUIRED)
-  find_package(sensor_msgs REQUIRED)
-  find_package(test_msgs REQUIRED)
-  # Only rmw_zenoh_cpp implements the broker hooks of rmw.
-  ament_add_gtest(test_broker test/test_broker.cpp ENV RMW_IMPLEMENTATION=rmw_zenoh_cpp)
-  target_link_libraries(test_broker ${PROJECT_NAME} mimick rcl::rcl
-    ${sensor_msgs_TARGETS} ${test_msgs_TARGETS})
 endif()
 ament_package()
