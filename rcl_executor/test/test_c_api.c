@@ -8,24 +8,11 @@
 
 #include "rcl_executor/executor.h"
 
-struct state
-{
-  rcl_executor_handle_t * handle;
-  int count;
-};
-
-static void work(void * context)
-{
-  struct state * state = context;
-  ++state->count;
-  rcl_executor_stop(state->handle);
-}
-
 int main(void)
 {
   rcl_executor_t * executor = NULL;
   if (rcl_executor_create(&executor) != RCL_RET_OK) {return 1;}
-  struct state state = {rcl_executor_get_handle(executor), 0};
+  int state = 0;
   rcl_executor_id_t id;
   if (rcl_executor_add_group(executor, 1, RCL_EXECUTOR_MUTUALLY_EXCLUSIVE) != RCL_RET_OK) {
     return 5;
@@ -39,9 +26,6 @@ int main(void)
   if (item.context != &state || item.count != 1) {return 9;}
   if (rcl_executor_complete(executor, item.token) != RCL_RET_OK) {return 10;}
   if (rcl_executor_remove(executor, id) != RCL_RET_OK) {return 11;}
-  if (rcl_executor_post(executor, work, &state, 0) != RCL_RET_OK) {return 2;}
-  if (rcl_executor_spin(executor, 1, NULL, NULL) != RCL_RET_OK) {return 3;}
   rcl_executor_destroy(executor);
-  rcl_executor_handle_destroy(state.handle);
-  return state.count == 1 ? 0 : 4;
+  return 0;
 }

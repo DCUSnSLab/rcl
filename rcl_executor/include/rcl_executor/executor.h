@@ -62,8 +62,6 @@ typedef enum rcl_executor_result_e
   RCL_EXECUTOR_ERROR
 } rcl_executor_result_t;
 
-typedef void (*rcl_executor_work_fn)(void * context);
-
 typedef struct rcl_executor_item_s
 {
   rcl_executor_id_t registration;
@@ -73,10 +71,7 @@ typedef struct rcl_executor_item_s
   void * context;
   size_t count;
   rcl_timer_call_info_t timer_info;
-  rcl_executor_work_fn function;
 } rcl_executor_item_t;
-
-typedef void (*rcl_executor_dispatch_fn)(const rcl_executor_item_t * item, void * context);
 
 // Selection follows the rclcpp wait set: one readiness snapshot per round, one take per entity,
 // in wait-set slot order: timers, subscriptions, services, clients, then waitables
@@ -244,17 +239,6 @@ rcl_ret_t rcl_executor_remove(rcl_executor_t * executor, rcl_executor_id_t regis
 RCL_EXECUTOR_PUBLIC
 rcl_ret_t rcl_executor_notify(
   rcl_executor_t * executor, rcl_executor_id_t registration, size_t count);
-/**
- * Attribute          | Adherence
- * ------------------ | -------------
- * Allocates Memory   | Yes
- * Thread-Safe        | Yes
- * Uses Atomics       | Yes
- * Lock-Free          | No
- */
-RCL_EXECUTOR_PUBLIC
-rcl_ret_t rcl_executor_post(
-  rcl_executor_t * executor, rcl_executor_work_fn function, void * context, uint64_t group);
 
 // Timeout is in nanoseconds, negative for unlimited. A wake returns INTERRUPTED for recollection.
 /**
@@ -302,20 +286,6 @@ rcl_executor_result_t rcl_executor_next_excluding(
  */
 RCL_EXECUTOR_PUBLIC
 rcl_ret_t rcl_executor_complete(rcl_executor_t * executor, uint64_t token);
-
-// Dispatch must not throw through the C boundary. Each item is completed after dispatch returns.
-/**
- * Attribute          | Adherence
- * ------------------ | -------------
- * Allocates Memory   | Yes
- * Thread-Safe        | Yes [1]
- * Uses Atomics       | Yes
- * Lock-Free          | No
- * <i>[1] one spin runs at a time; a concurrent call returns #RCL_RET_ERROR</i>
- */
-RCL_EXECUTOR_PUBLIC
-rcl_ret_t rcl_executor_spin(
-  rcl_executor_t * executor, size_t threads, rcl_executor_dispatch_fn dispatch, void * context);
 
 #ifdef __cplusplus
 }

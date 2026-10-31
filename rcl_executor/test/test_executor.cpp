@@ -43,6 +43,23 @@ protected:
   }
 };
 
+// Claims, dispatches and completes items on the calling thread until the executor stops.
+template<typename Dispatch>
+void drive(rcl_executor_t * executor, Dispatch dispatch)
+{
+  for (;; ) {
+    auto status = rcl_executor_wait(executor, -1);
+    if (status == RCL_EXECUTOR_STOPPED) {return;}
+    ASSERT_NE(RCL_EXECUTOR_ERROR, status);
+    rcl_executor_item_t item{};
+    status = rcl_executor_next(executor, &item);
+    ASSERT_NE(RCL_EXECUTOR_ERROR, status);
+    if (status != RCL_EXECUTOR_READY) {continue;}
+    dispatch(item);
+    ASSERT_EQ(RCL_RET_OK, rcl_executor_complete(executor, item.token));
+  }
+}
+
 // Clients key groups by address, so a removed group's key returns as a new group of another type.
 TEST_F(Core, removed_group_key_is_reused_with_another_type)
 {
@@ -144,31 +161,6 @@ TEST_F(Core, guard_coalesces_and_timer_advances_at_claim)
   EXPECT_EQ(RCL_RET_OK, rcl_shutdown(&context));
   EXPECT_EQ(RCL_RET_OK, rcl_context_fini(&context));
   EXPECT_EQ(RCL_RET_OK, rcl_init_options_fini(&options));
-}
-
-TEST_F(Core, push_runs_posts_and_exclusive_groups_do_not_overlap)
-{
-  struct State
-  {
-    std::atomic<int> active{0}, maximum{0}, count{0};
-    rcl_executor_handle_t * handle;
-  } state;
-  state.handle = handle;
-  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_group(executor, 1, RCL_EXECUTOR_MUTUALLY_EXCLUSIVE));
-  for (int i = 0; i < 100; ++i) {
-    ASSERT_EQ(RCL_RET_OK, rcl_executor_post(executor, [](void * data) {
-        auto & s = *static_cast<State *>(data);
-        int n = ++s.active;
-        int old = s.maximum.load();
-        while (old < n && !s.maximum.compare_exchange_weak(old, n)) {}
-        std::this_thread::yield();
-        --s.active;
-        if (++s.count == 100) {rcl_executor_stop(s.handle);}
-      }, &state, 1));
-  }
-  EXPECT_EQ(RCL_RET_OK, rcl_executor_spin(executor, 4, nullptr, nullptr));
-  EXPECT_EQ(100, state.count);
-  EXPECT_EQ(1, state.maximum);
 }
 
 TEST_F(Core, equivalent_clock_handles_do_not_multiply_deadline_queries)
@@ -313,14 +305,12 @@ TEST_F(Core, timer_created_while_spinning_follows_a_backward_jump)
   ASSERT_EQ(RCL_RET_OK,
     rcl_executor_add(executor, RCL_EXECUTOR_TIMER, &first, nullptr, 0, &first_id));
   std::thread spin([&] {
-      EXPECT_EQ(RCL_RET_OK, rcl_executor_spin(executor, 1,
-      [](const rcl_executor_item_t * item, void * data) {
-        auto & s = *static_cast<State *>(data);
+      drive(executor, [&state](const rcl_executor_item_t & item) {
         int64_t now;
-        EXPECT_EQ(RCL_RET_OK, rcl_clock_get_now(s.clock, &now));
-        std::lock_guard<std::mutex> lock(s.mutex);
-        s.calls[item->entity].push_back(now);
-      }, &state));
+        EXPECT_EQ(RCL_RET_OK, rcl_clock_get_now(state.clock, &now));
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.calls[item.entity].push_back(now);
+      });
     });
   std::this_thread::sleep_for(20ms);
   // Its jump callback runs after the executor's, which was registered with the first timer.

@@ -158,13 +158,11 @@ struct Entry
   size_t pending = 0;
   size_t active = 0;
   bool registered = true;
-  bool one_shot = false;
   bool in_heap = false;
   size_t position = 0;
   int64_t deadline = 0;
   Clock * clock = nullptr;
   rcl_clock_t * timer_clock = nullptr;
-  rcl_executor_work_fn function = nullptr;
 };
 
 void Clock::exchange(size_t a, size_t b)
@@ -261,7 +259,6 @@ struct rcl_executor_s
   uint64_t sequence = 0;
   uint64_t token_sequence = 0;
   uint64_t clock_sequence = 0;
-  std::atomic<bool> spinning{false};
   rcl_executor_trace_client_t trace_client = RCL_EXECUTOR_TRACE_OTHER;
 
   static void notification(const void * data, size_t count)
@@ -462,8 +459,7 @@ struct rcl_executor_s
     return nullptr;
   }
 
-  // A spin thread completing its own claim loops back to claim again, so it needs no wake.
-  rcl_ret_t complete(uint64_t token, bool wake)
+  rcl_ret_t complete(uint64_t token)
   {
     auto executor = this;
     return boundary([&] {
@@ -482,10 +478,9 @@ struct rcl_executor_s
                }
                executor->claims.erase(found);
                rcl_executor_trace_item_completed(executor, entry->id);
-               if (entry->one_shot) {executor->entries.erase(entry->id);}
              // Only a released group or a rescheduled observer can change what waiters see.
-               if (observer || (wake &&
-               group.type == RCL_EXECUTOR_MUTUALLY_EXCLUSIVE && executor->any_eligible()))
+               if (observer ||
+               (group.type == RCL_EXECUTOR_MUTUALLY_EXCLUSIVE && executor->any_eligible()))
                {
                  executor->control->ring(0, 1);
                }
@@ -696,30 +691,6 @@ rcl_ret_t rcl_executor_notify(
     });
 }
 
-rcl_ret_t rcl_executor_post(
-  rcl_executor_t * executor, rcl_executor_work_fn function, void * context, uint64_t group)
-{
-  return boundary([&] {
-             std::lock_guard<std::mutex> lock(executor->mutex);
-             if (executor->groups.count(group) == 0 || !executor->groups.at(group).enabled) {
-               throw std::invalid_argument("unknown group");
-             }
-             auto entry = std::make_shared<Entry>();
-             entry->owner = executor;
-             entry->id = ++executor->sequence;
-             entry->order = entry->id;
-             entry->type = RCL_EXECUTOR_WORK;
-             entry->entity = nullptr;
-             entry->context = context;
-             entry->group = group;
-             entry->function = function;
-             entry->one_shot = true;
-             executor->entries.emplace(entry->id, entry);
-             executor->enqueue(entry, 1);
-             executor->control->ring();
-    });
-}
-
 static rcl_executor_result_t wait_impl(rcl_executor_t * executor, int64_t timeout_ns)
 {
   auto start = Steady::now();
@@ -801,7 +772,6 @@ rcl_executor_result_t rcl_executor_next_excluding(
     item->entity = entry->entity;
     item->context = entry->context;
     item->count = 1;
-    item->function = entry->function;
     if (entry->type == RCL_EXECUTOR_TIMER) {
       auto result = rcl_timer_call_with_info(
         const_cast<rcl_timer_t *>(static_cast<const rcl_timer_t *>(entry->entity)),
@@ -831,58 +801,7 @@ rcl_executor_result_t rcl_executor_next_excluding(
 
 rcl_ret_t rcl_executor_complete(rcl_executor_t * executor, uint64_t token)
 {
-  return executor->complete(token, true);
-}
-
-rcl_ret_t rcl_executor_spin(
-  rcl_executor_t * executor, size_t threads, rcl_executor_dispatch_fn dispatch, void * context)
-{
-  if (executor->spinning.exchange(true)) {
-    RCL_SET_ERROR_MSG("executor is already spinning");
-    return RCL_RET_ERROR;
-  }
-  auto result = boundary([&] {
-        std::atomic<bool> failed{false};
-        auto run = [&]() {
-          for (;; ) {
-            auto status = rcl_executor_wait(executor, -1);
-            if (status == RCL_EXECUTOR_STOPPED) {return;}
-            rcl_executor_item_t item{};
-            if (status != RCL_EXECUTOR_ERROR) {status = rcl_executor_next(executor, &item);}
-            if (status == RCL_EXECUTOR_ERROR) {
-              failed = true;
-              executor->control->ring(1);
-              return;
-            }
-            if (status != RCL_EXECUTOR_READY) {continue;}
-            if (item.function) {item.function(item.context);} else {dispatch(&item, context);}
-            if (executor->complete(item.token, false) != RCL_RET_OK) {
-              failed = true;
-              executor->control->ring(1);
-              return;
-            }
-          }
-        };
-        std::vector<std::thread> workers;
-        try {
-          for (size_t i = 1; i < std::max<size_t>(threads, 1); ++i) {
-            workers.emplace_back(run);
-          }
-        } catch (...) {
-          executor->control->ring(1);
-          for (auto & worker : workers) {
-            worker.join();
-          }
-          throw;
-        }
-        run();
-        for (auto & worker : workers) {
-          worker.join();
-        }
-        if (failed) {throw std::runtime_error("executor worker failed");}
-    });
-  executor->spinning = false;
-  return result;
+  return executor->complete(token);
 }
 }  // extern "C"
 

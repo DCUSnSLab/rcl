@@ -23,7 +23,7 @@ Handles, which outlive the executor and can be used from other threads:
 - `rcl_executor_handle_destroy()`: frees a handle.
 - `rcl_executor_wake()`: wakes waiting threads.
 - `rcl_executor_interrupt()`: wakes waiting threads and sets the interrupt flag.
-- `rcl_executor_stop()`: sets the stop flag, so that wait and next return `RCL_EXECUTOR_STOPPED` and spin returns.
+- `rcl_executor_stop()`: sets the stop flag, so that wait and next return `RCL_EXECUTOR_STOPPED`.
 
 Groups:
 
@@ -36,7 +36,6 @@ Registrations and work:
 - `rcl_executor_remove()`: unregisters an entity and clears its readiness callback.
 - `rcl_executor_set_order()`: sets the position of a registration within its kind in a round.
 - `rcl_executor_notify()`: adds readiness credits to a registration.
-- `rcl_executor_post()`: queues a one-shot function call in a group.
 
 Waiting and claiming:
 
@@ -44,7 +43,6 @@ Waiting and claiming:
 - `rcl_executor_next()`: claims one ready item and calls the rcl timer if the item is a timer.
 - `rcl_executor_next_excluding()`: like `rcl_executor_next()`, but skips the given registrations.
 - `rcl_executor_complete()`: releases a claimed item by its token.
-- `rcl_executor_spin()`: runs wait, next, dispatch and complete on the calling thread and on `threads - 1` more threads until the executor stops.
 
 ## Functions in `rcl_executor/trace.h`
 
