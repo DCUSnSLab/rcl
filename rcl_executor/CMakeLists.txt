@@ -4,6 +4,8 @@ find_package(ament_cmake REQUIRED)
 find_package(rcl REQUIRED)
 find_package(Threads REQUIRED)
 add_library(${PROJECT_NAME} SHARED src/executor.cpp src/trace.cpp)
+# Errors cross the C API as return codes; a throw in the scheduler does not compile.
+set_source_files_properties(src/executor.cpp PROPERTIES COMPILE_OPTIONS -fno-exceptions)
 target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17)
 target_compile_definitions(${PROJECT_NAME} PRIVATE RCL_EXECUTOR_BUILDING_LIBRARY)
 set_target_properties(${PROJECT_NAME} PROPERTIES CXX_VISIBILITY_PRESET hidden
@@ -24,6 +26,12 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_executor test/test_executor.cpp)
   target_link_libraries(test_executor ${PROJECT_NAME} Threads::Threads)
+  find_package(osrf_testing_tools_cpp REQUIRED)
+  get_target_property(memory_tools_preload
+    osrf_testing_tools_cpp::memory_tools LIBRARY_PRELOAD_ENVIRONMENT_VARIABLE)
+  ament_add_gtest(test_rules test/test_rules.cpp ENV ${memory_tools_preload} TIMEOUT 60)
+  target_link_libraries(test_rules ${PROJECT_NAME} osrf_testing_tools_cpp::memory_tools
+    Threads::Threads)
   # Compile the production scheduler with counting trace bodies, without changing the library.
   ament_add_gtest(test_trace src/executor.cpp test/test_trace.cpp)
   target_compile_features(test_trace PRIVATE cxx_std_17)

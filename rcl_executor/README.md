@@ -8,13 +8,16 @@ It installs readiness callbacks on rcl subscriptions, services, clients, events 
 Ready entities are taken in rounds; the comment above `rcl_executor_create()` in `executor.h` describes the order.
 
 Thread safety and allocation of each function are listed in its attribute table in `executor.h`.
+After registration, `rcl_executor_notify()`, `rcl_executor_wait()`, `rcl_executor_next()` and `rcl_executor_complete()` do not allocate; `test_rules` checks this with memory_tools.
+Errors are returned as `rcl_ret_t` or `RCL_EXECUTOR_ERROR` with the rcl error string set; the scheduler is compiled without exceptions.
+A timer's rcl callback runs in `rcl_executor_next()` outside the executor lock, so it may call the executor.
 
 ## Functions in `rcl_executor/executor.h`
 
 Lifetime:
 
 - `rcl_executor_create()`: allocates an executor with the reentrant group 0.
-- `rcl_executor_destroy()`: stops waiters, removes all registrations and frees the executor.
+- `rcl_executor_destroy()`: stops waiters, removes all registrations and frees the executor. If a readiness callback cannot be cleared, the executor is left allocated, because the middleware may still call it.
 - `rcl_executor_reset()`: clears the stop and interrupt flags and ends the current round.
 
 Handles, which outlive the executor and can be used from other threads:

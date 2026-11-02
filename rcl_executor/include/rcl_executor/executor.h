@@ -102,6 +102,8 @@ RCL_EXECUTOR_PUBLIC
 rcl_ret_t rcl_executor_set_order(
   rcl_executor_t * executor, rcl_executor_id_t registration, uint64_t order);
 // Stop and join drivers and finish outstanding claims before destroying the executor.
+// If a readiness callback cannot be cleared, the executor is left allocated, because the
+// middleware may still call it.
 /**
  * Attribute          | Adherence
  * ------------------ | -------------
@@ -231,7 +233,7 @@ rcl_ret_t rcl_executor_remove(rcl_executor_t * executor, rcl_executor_id_t regis
 /**
  * Attribute          | Adherence
  * ------------------ | -------------
- * Allocates Memory   | Yes
+ * Allocates Memory   | No [1]
  * Thread-Safe        | Yes
  * Uses Atomics       | Yes
  * Lock-Free          | No
@@ -244,7 +246,7 @@ rcl_ret_t rcl_executor_notify(
 /**
  * Attribute          | Adherence
  * ------------------ | -------------
- * Allocates Memory   | Yes
+ * Allocates Memory   | No [1]
  * Thread-Safe        | Yes
  * Uses Atomics       | Yes
  * Lock-Free          | No
@@ -256,7 +258,7 @@ rcl_executor_result_t rcl_executor_wait(rcl_executor_t * executor, int64_t timeo
 /**
  * Attribute          | Adherence
  * ------------------ | -------------
- * Allocates Memory   | Yes
+ * Allocates Memory   | No [1]
  * Thread-Safe        | Yes
  * Uses Atomics       | Yes
  * Lock-Free          | No
@@ -267,7 +269,7 @@ rcl_executor_result_t rcl_executor_next(rcl_executor_t * executor, rcl_executor_
 /**
  * Attribute          | Adherence
  * ------------------ | -------------
- * Allocates Memory   | Yes
+ * Allocates Memory   | No [1]
  * Thread-Safe        | Yes
  * Uses Atomics       | Yes
  * Lock-Free          | No
@@ -279,13 +281,17 @@ rcl_executor_result_t rcl_executor_next_excluding(
 /**
  * Attribute          | Adherence
  * ------------------ | -------------
- * Allocates Memory   | Yes
+ * Allocates Memory   | No [1]
  * Thread-Safe        | Yes
  * Uses Atomics       | Yes
  * Lock-Free          | No
  */
 RCL_EXECUTOR_PUBLIC
 rcl_ret_t rcl_executor_complete(rcl_executor_t * executor, uint64_t token);
+// [1] Not after registration: capacity for every registration is reserved by rcl_executor_add.
+// Only more claims in flight at once than there are registrations grow the claim pool.
+// Errors are return codes; the scheduler is built without exceptions, so an allocation failure
+// inside a standard container ends the process.
 
 #ifdef __cplusplus
 }

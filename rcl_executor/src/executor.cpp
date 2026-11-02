@@ -24,8 +24,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
-#include <thread>
+#include <new>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -159,6 +158,8 @@ struct Entry
   size_t active = 0;
   bool registered = true;
   bool in_heap = false;
+  // A timer whose rcl call runs outside the executor lock.
+  bool calling = false;
   size_t position = 0;
   int64_t deadline = 0;
   Clock * clock = nullptr;
@@ -218,26 +219,13 @@ void Clock::erase(Entry & entry)
   }
 }
 
-template<typename F>
-rcl_ret_t boundary(F && function)
+// Claims are slots reused across cycles; a token is the slot index and its use serial.
+struct Claim
 {
-  try {
-    function();
-    return RCL_RET_OK;
-  } catch (const std::bad_alloc &) {
-    RCL_SET_ERROR_MSG("executor allocation failed");
-    return RCL_RET_BAD_ALLOC;
-  } catch (const std::exception & error) {
-    RCL_SET_ERROR_MSG(error.what());
-    return RCL_RET_ERROR;
-  }
-}
-void check(rcl_ret_t result)
-{
-  if (result != RCL_RET_OK) {
-    throw std::runtime_error(rcl_get_error_string().str);
-  }
-}
+  std::shared_ptr<Entry> entry;
+  uint32_t serial = 0;
+  bool used = false;
+};
 }  // namespace
 
 struct rcl_executor_handle_s
@@ -251,13 +239,14 @@ struct rcl_executor_s
   std::mutex mutex;
   std::unordered_map<uint64_t, Group> groups{{0, Group{RCL_EXECUTOR_REENTRANT}}};
   std::unordered_map<rcl_executor_id_t, std::shared_ptr<Entry>> entries;
-  std::unordered_map<uint64_t, std::shared_ptr<Entry>> claims;
   std::unordered_map<uint64_t, std::unique_ptr<Clock>> clocks;
-  std::deque<std::shared_ptr<Entry>> ready;
+  // Capacity for every registration is reserved in add, so the cycle calls never grow these.
+  std::vector<std::shared_ptr<Entry>> ready;
   std::vector<std::shared_ptr<Entry>> round;
+  std::vector<Claim> claims;
+  std::vector<uint32_t> free_claims;
   bool in_round = false;
   uint64_t sequence = 0;
-  uint64_t token_sequence = 0;
   uint64_t clock_sequence = 0;
   rcl_executor_trace_client_t trace_client = RCL_EXECUTOR_TRACE_OTHER;
 
@@ -267,15 +256,18 @@ struct rcl_executor_s
     auto self = entry->owner;
     {
       std::lock_guard<std::mutex> lock(self->mutex);
-      if (!entry->registered) {
+      auto found = self->entries.find(entry->id);
+      if (!entry->registered || found == self->entries.end()) {
         keep_residual(*entry, count);
         return;
       }
-      self->enqueue(self->entries.at(entry->id), count);
+      self->enqueue(found->second, count);
     }
     self->control->ring(0, 1);
   }
 
+  // shortcut: a sample that arrives while its registration is being removed allocates a map
+  // node here; replace the map with a slot in the entity when a test shows this race matters.
   static void keep_residual(const Entry & entry, size_t count)
   {
     if (count == 0) {return;}
@@ -350,65 +342,84 @@ struct rcl_executor_s
     }
   }
 
-  void schedule(Entry & entry)
+  void unready(const std::shared_ptr<Entry> & entry)
+  {
+    auto found = std::find(ready.begin(), ready.end(), entry);
+    if (found != ready.end()) {ready.erase(found);}
+  }
+
+  rcl_ret_t schedule(Entry & entry)
   {
     auto & clock = *entry.clock;
     if (entry.in_heap) {
       clock.erase(entry);
     }
-    bool canceled = false;
-    auto timer = static_cast<const rcl_timer_t *>(entry.entity);
-    check(rcl_timer_is_canceled(timer, &canceled));
-    if (!canceled && entry.pending == 0 && entry.registered &&
-      (entry.type != RCL_EXECUTOR_TIMER_OBSERVER || entry.active == 0))
+    if (entry.pending != 0 || !entry.registered || entry.calling ||
+      (entry.type == RCL_EXECUTOR_TIMER_OBSERVER && entry.active != 0))
     {
-      int64_t deadline;
-      check(rcl_timer_get_next_call_time(timer, &deadline));
-      entry.deadline = deadline;
-      clock.insert(entry);
+      return RCL_RET_OK;
     }
+    auto timer = static_cast<const rcl_timer_t *>(entry.entity);
+    bool canceled = false;
+    auto result = rcl_timer_is_canceled(timer, &canceled);
+    if (result != RCL_RET_OK || canceled) {return result;}
+    int64_t deadline;
+    result = rcl_timer_get_next_call_time(timer, &deadline);
+    if (result != RCL_RET_OK) {return result;}
+    entry.deadline = deadline;
+    clock.insert(entry);
+    return RCL_RET_OK;
   }
 
-  int64_t timers()
+  // Moves due timers to the ready queue and stores the time to the next deadline (-1: none).
+  rcl_ret_t timers(int64_t * delay)
   {
-    int64_t delay = -1;
+    *delay = -1;
     for (auto & pair : clocks) {
       auto & clock = *pair.second;
       if (clock.dirty.exchange(false, std::memory_order_acq_rel)) {
         for (auto & entry : entries) {
-          if (entry.second->clock == &clock) {schedule(*entry.second);}
+          if (entry.second->clock != &clock) {continue;}
+          auto result = schedule(*entry.second);
+          if (result != RCL_RET_OK) {return result;}
         }
       }
       int64_t now;
-      check(rcl_clock_get_now(clock.clock, &now));
+      auto result = rcl_clock_get_now(clock.clock, &now);
+      if (result != RCL_RET_OK) {return result;}
       while (!clock.heap.empty() && clock.heap.front()->deadline <= now) {
         auto entry = clock.heap.front();
         clock.erase(*entry);
         bool is_ready;
-        check(rcl_timer_is_ready(static_cast<const rcl_timer_t *>(entry->entity), &is_ready));
-        if (is_ready) {
-          enqueue(entries.at(entry->id), 1);
-        } else {
-          schedule(*entry);
+        result = rcl_timer_is_ready(static_cast<const rcl_timer_t *>(entry->entity), &is_ready);
+        if (result != RCL_RET_OK) {return result;}
+        if (!is_ready) {
+          result = schedule(*entry);
+          if (result != RCL_RET_OK) {return result;}
+          continue;
         }
+        auto found = entries.find(entry->id);
+        if (found != entries.end()) {enqueue(found->second, 1);}
       }
       bool ros = false;
       if (clock.clock->type == RCL_ROS_TIME) {
-        check(rcl_is_enabled_ros_time_override(clock.clock, &ros));
+        result = rcl_is_enabled_ros_time_override(clock.clock, &ros);
+        if (result != RCL_RET_OK) {return result;}
       }
       if (ros || clock.heap.empty()) {continue;}
-      int64_t deadline = clock.heap.front()->deadline;
-      int64_t remaining = std::max<int64_t>(0, deadline - now);
-      if (delay < 0 || remaining < delay) {delay = remaining;}
+      int64_t remaining = std::max<int64_t>(0, clock.heap.front()->deadline - now);
+      if (*delay < 0 || remaining < *delay) {*delay = remaining;}
     }
-    return delay;
+    return RCL_RET_OK;
   }
 
   bool eligible(const Entry & entry)
   {
-    const auto & group = groups.at(entry.group);
-    return entry.registered && entry.pending && group.enabled &&
-           (group.type == RCL_EXECUTOR_REENTRANT || group.active == 0);
+    if (!entry.registered || !entry.pending) {return false;}
+    auto found = groups.find(entry.group);
+    if (found == groups.end()) {return false;}
+    const auto & group = found->second;
+    return group.enabled && (group.type == RCL_EXECUTOR_REENTRANT || group.active == 0);
   }
 
   static int kind(const Entry & entry)
@@ -422,7 +433,7 @@ struct rcl_executor_s
     }
   }
 
-  void start_round(std::vector<std::shared_ptr<Entry>> & round)
+  void start_round()
   {
     round.clear();
     for (auto & entry : ready) {
@@ -440,7 +451,7 @@ struct rcl_executor_s
     auto allowed = [&](const auto & entry) {
         return count == 0 || std::find(excluded, excluded + count, entry->id) == excluded + count;
       };
-    if (!in_round) {start_round(round); in_round = true;}
+    if (!in_round) {start_round(); in_round = true;}
     for (auto it = round.begin(); it != round.end(); ) {
       auto entry = *it;
       if (!eligible(*entry)) {
@@ -459,32 +470,52 @@ struct rcl_executor_s
     return nullptr;
   }
 
-  rcl_ret_t complete(uint64_t token)
+  // Grows the claim pool only when more items are in flight than registrations.
+  void reserve(size_t registrations)
   {
-    auto executor = this;
-    return boundary([&] {
-               std::lock_guard<std::mutex> lock(executor->mutex);
-               auto found = executor->claims.find(token);
-               if (found == executor->claims.end()) {
-                 throw std::invalid_argument("unknown completion token");
-               }
-               auto entry = found->second;
-               auto & group = executor->groups.at(entry->group);
-               --group.active;
-               --entry->active;
-               bool observer = entry->registered && entry->type == RCL_EXECUTOR_TIMER_OBSERVER;
-               if (observer) {
-                 executor->schedule(*entry);
-               }
-               executor->claims.erase(found);
-               rcl_executor_trace_item_completed(executor, entry->id);
-             // Only a released group or a rescheduled observer can change what waiters see.
-               if (observer ||
-               (group.type == RCL_EXECUTOR_MUTUALLY_EXCLUSIVE && executor->any_eligible()))
-               {
-                 executor->control->ring(0, 1);
-               }
-    });
+    ready.reserve(registrations);
+    round.reserve(registrations);
+    while (claims.size() < registrations) {
+      free_claims.push_back(static_cast<uint32_t>(claims.size()));
+      claims.emplace_back();
+    }
+    free_claims.reserve(claims.size());
+  }
+
+  uint64_t claim(const std::shared_ptr<Entry> & entry)
+  {
+    if (free_claims.empty()) {reserve(claims.size() + 1);}
+    auto index = free_claims.back();
+    free_claims.pop_back();
+    auto & slot = claims[index];
+    slot.entry = entry;
+    slot.used = true;
+    ++slot.serial;
+    ++groups.find(entry->group)->second.active;
+    ++entry->active;
+    return (static_cast<uint64_t>(slot.serial) << 32) | index;
+  }
+
+  Claim * find_claim(uint64_t token)
+  {
+    auto index = static_cast<uint32_t>(token & 0xffffffffu);
+    auto serial = static_cast<uint32_t>(token >> 32);
+    if (index >= claims.size() || !claims[index].used || claims[index].serial != serial) {
+      return nullptr;
+    }
+    return &claims[index];
+  }
+
+  // Returns the entry of a released claim; the caller holds the lock.
+  std::shared_ptr<Entry> release(Claim & slot)
+  {
+    auto entry = std::move(slot.entry);
+    slot.entry.reset();
+    slot.used = false;
+    free_claims.push_back(static_cast<uint32_t>(&slot - claims.data()));
+    --groups.find(entry->group)->second.active;
+    --entry->active;
+    return entry;
   }
 
   bool any_eligible()
@@ -492,56 +523,134 @@ struct rcl_executor_s
     return std::any_of(ready.begin(), ready.end(),
              [this](const auto & entry) {return eligible(*entry);});
   }
+
+  rcl_ret_t complete(uint64_t token)
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto slot = find_claim(token);
+    if (!slot) {
+      RCL_SET_ERROR_MSG("unknown completion token");
+      return RCL_RET_INVALID_ARGUMENT;
+    }
+    auto entry = release(*slot);
+    const auto & group = groups.find(entry->group)->second;
+    bool observer = entry->registered && entry->type == RCL_EXECUTOR_TIMER_OBSERVER;
+    rcl_ret_t result = RCL_RET_OK;
+    if (observer) {
+      result = schedule(*entry);
+    }
+    rcl_executor_trace_item_completed(this, entry->id);
+    // Only a released group or a rescheduled observer can change what waiters see.
+    if (observer || (group.type == RCL_EXECUTOR_MUTUALLY_EXCLUSIVE && any_eligible())) {
+      control->ring(0, 1);
+    }
+    return result;
+  }
+
+  rcl_ret_t add_clock(Entry & entry)
+  {
+    rcl_clock_t * clock;
+    auto result = rcl_timer_clock(static_cast<const rcl_timer_t *>(entry.entity), &clock);
+    if (result != RCL_RET_OK) {return result;}
+    entry.timer_clock = clock;
+    auto found = std::find_if(clocks.begin(), clocks.end(), [clock](const auto & pair) {
+          auto existing = pair.second->clock;
+          if (clock->type == RCL_ROS_TIME) {return existing == clock;}
+          return existing->type == clock->type && existing->get_now == clock->get_now &&
+                 existing->data == clock->data;
+        });
+    if (found == clocks.end()) {
+      auto manager = std::make_unique<Clock>();
+      manager->id = ++clock_sequence;
+      manager->clock = clock;
+      manager->control = control.get();
+      if (clock->type == RCL_ROS_TIME) {
+        rcl_jump_threshold_t threshold{true, {1}, {-1}};
+        result = rcl_clock_add_jump_callback(clock, threshold, Clock::jump, manager.get());
+        if (result != RCL_RET_OK) {return result;}
+      }
+      auto id = manager->id;
+      found = clocks.emplace(id, std::move(manager)).first;
+    }
+    entry.clock = found->second.get();
+    entry.clock->heap.reserve(entries.size() + 1);
+    return RCL_RET_OK;
+  }
 };
 
 extern "C"
 {
 rcl_ret_t rcl_executor_create(rcl_executor_t ** executor)
 {
-  return boundary([&] {*executor = new rcl_executor_t();});
+  *executor = new (std::nothrow) rcl_executor_t();
+  if (!*executor) {
+    RCL_SET_ERROR_MSG("executor allocation failed");
+    return RCL_RET_BAD_ALLOC;
+  }
+  return RCL_RET_OK;
 }
 
 rcl_ret_t rcl_executor_remove_group(rcl_executor_t * executor, uint64_t group)
 {
-  return boundary([&] {
-             std::lock_guard<std::mutex> lock(executor->mutex);
-             executor->groups.at(group).enabled = false;
-             executor->control->ring();
-    });
+  std::lock_guard<std::mutex> lock(executor->mutex);
+  auto found = executor->groups.find(group);
+  if (found == executor->groups.end()) {
+    RCL_SET_ERROR_MSG("unknown group");
+    return RCL_RET_INVALID_ARGUMENT;
+  }
+  found->second.enabled = false;
+  executor->control->ring();
+  return RCL_RET_OK;
 }
 
 rcl_ret_t rcl_executor_set_order(
   rcl_executor_t * executor, rcl_executor_id_t registration, uint64_t order)
 {
-  return boundary([&] {
-             std::lock_guard<std::mutex> lock(executor->mutex);
-             executor->entries.at(registration)->order = order;
-    });
+  std::lock_guard<std::mutex> lock(executor->mutex);
+  auto found = executor->entries.find(registration);
+  if (found == executor->entries.end()) {
+    RCL_SET_ERROR_MSG("unknown registration");
+    return RCL_RET_INVALID_ARGUMENT;
+  }
+  found->second->order = order;
+  return RCL_RET_OK;
 }
 
 void rcl_executor_destroy(rcl_executor_t * executor)
 {
   if (!executor) {return;}
   executor->control->ring(1);
-  while (!executor->entries.empty()) {
-    auto result = rcl_executor_remove(executor, executor->entries.begin()->first);
-    if (result != RCL_RET_OK) {rcl_reset_error();}
+  std::vector<rcl_executor_id_t> ids;
+  {
+    std::lock_guard<std::mutex> lock(executor->mutex);
+    ids.reserve(executor->entries.size());
+    for (const auto & pair : executor->entries) {
+      ids.push_back(pair.first);
+    }
+  }
+  // Each registration is removed once. One whose readiness callback could not be cleared may
+  // still be called by the middleware, so the executor is then left allocated.
+  bool cleared = true;
+  for (auto id : ids) {
+    if (rcl_executor_remove(executor, id) != RCL_RET_OK) {
+      rcl_reset_error();
+      cleared = false;
+    }
   }
   for (auto & pair : executor->clocks) {
     auto result = rcl_clock_remove_jump_callback(pair.second->clock, Clock::jump,
         pair.second.get());
-    if (result != RCL_RET_OK) {rcl_reset_error();}
+    if (result != RCL_RET_OK) {
+      rcl_reset_error();
+      cleared = false;
+    }
   }
-  delete executor;
+  if (cleared) {delete executor;}
 }
 
 rcl_executor_handle_t * rcl_executor_get_handle(rcl_executor_t * executor)
 {
-  try {
-    return new rcl_executor_handle_t{executor->control};
-  } catch (...) {
-    return nullptr;
-  }
+  return new (std::nothrow) rcl_executor_handle_t{executor->control};
 }
 void rcl_executor_handle_destroy(rcl_executor_handle_t * handle) {delete handle;}
 void rcl_executor_wake(rcl_executor_handle_t * handle) {handle->control->ring();}
@@ -558,169 +667,153 @@ void rcl_executor_reset(rcl_executor_t * executor)
 rcl_ret_t rcl_executor_add_group(
   rcl_executor_t * executor, uint64_t group, rcl_executor_group_type_t type)
 {
-  return boundary([&] {
-             std::lock_guard<std::mutex> lock(executor->mutex);
-             auto inserted = executor->groups.emplace(group, Group{type});
-             auto & value = inserted.first->second;
-             if (!inserted.second && value.type != type) {
-               if (value.enabled) {throw std::invalid_argument("group type cannot change");}
-               value.type = type;
-             }
-             if (!value.enabled) {
-               value.enabled = true;
-               executor->control->ring();
-             }
-    });
+  std::lock_guard<std::mutex> lock(executor->mutex);
+  auto inserted = executor->groups.emplace(group, Group{type});
+  auto & value = inserted.first->second;
+  if (!inserted.second && value.type != type) {
+    if (value.enabled) {
+      RCL_SET_ERROR_MSG("group type cannot change");
+      return RCL_RET_INVALID_ARGUMENT;
+    }
+    value.type = type;
+  }
+  if (!value.enabled) {
+    value.enabled = true;
+    executor->control->ring();
+  }
+  return RCL_RET_OK;
 }
 
 rcl_ret_t rcl_executor_add(
   rcl_executor_t * executor, rcl_executor_entity_type_t type, const void * entity,
   void * context, uint64_t group, rcl_executor_id_t * registration)
 {
-  return boundary([&] {
-             auto entry = std::make_shared<Entry>();
-             entry->owner = executor;
-             entry->type = type;
-             entry->entity = entity;
-             entry->context = context;
-             entry->group = group;
-             {
-               std::lock_guard<std::mutex> lock(executor->mutex);
-               if (executor->groups.count(group) == 0 || !executor->groups.at(group).enabled) {
-                 throw std::invalid_argument("unknown group");
-               }
-               entry->id = ++executor->sequence;
-               entry->order = entry->id;
-               if (type == RCL_EXECUTOR_TIMER || type == RCL_EXECUTOR_TIMER_OBSERVER) {
-                 rcl_clock_t * clock;
-                 check(rcl_timer_clock(static_cast<const rcl_timer_t *>(entity), &clock));
-                 entry->timer_clock = clock;
-                 auto found = std::find_if(executor->clocks.begin(), executor->clocks.end(),
-                 [clock](const auto & pair) {
-                   auto existing = pair.second->clock;
-                   if (clock->type == RCL_ROS_TIME) {return existing == clock;}
-                   return existing->type == clock->type && existing->get_now == clock->get_now &&
-                          existing->data == clock->data;
-                   });
-                 if (found == executor->clocks.end()) {
-                   auto manager = std::make_unique<Clock>();
-                   manager->id = ++executor->clock_sequence;
-                   manager->clock = clock;
-                   manager->control = executor->control.get();
-                   if (clock->type == RCL_ROS_TIME) {
-                     rcl_jump_threshold_t threshold{true, {1}, {-1}};
-                     check(rcl_clock_add_jump_callback(clock, threshold, Clock::jump,
-                manager.get()));
-                   }
-                   auto id = manager->id;
-                   found = executor->clocks.emplace(id, std::move(manager)).first;
-                 }
-                 entry->clock = found->second.get();
-               }
-               executor->entries.emplace(entry->id, entry);
-               if (entry->clock) {executor->schedule(*entry);}
-             }
-      // Middleware may synchronously replay existing readiness while installing the callback.
-             auto result = rcl_executor_t::callback(*entry, true);
-             if (result != RCL_RET_OK) {
-               auto ignored = rcl_executor_remove(executor, entry->id);
-               (void)ignored;
-               check(result);
-             }
-             if (entry->entity && !entry->clock) {
-               std::lock_guard<std::mutex> lock(executor->mutex);
-               executor->enqueue(entry, rcl_executor_t::take_residual(*entry));
-             }
-             *registration = entry->id;
-             executor->control->ring();
-    });
+  auto entry = std::make_shared<Entry>();
+  entry->owner = executor;
+  entry->type = type;
+  entry->entity = entity;
+  entry->context = context;
+  entry->group = group;
+  {
+    std::lock_guard<std::mutex> lock(executor->mutex);
+    auto found = executor->groups.find(group);
+    if (found == executor->groups.end() || !found->second.enabled) {
+      RCL_SET_ERROR_MSG("unknown group");
+      return RCL_RET_INVALID_ARGUMENT;
+    }
+    if (type == RCL_EXECUTOR_TIMER || type == RCL_EXECUTOR_TIMER_OBSERVER) {
+      auto result = executor->add_clock(*entry);
+      if (result != RCL_RET_OK) {return result;}
+    }
+    entry->id = ++executor->sequence;
+    entry->order = entry->id;
+    executor->entries.emplace(entry->id, entry);
+    executor->reserve(executor->entries.size());
+    if (entry->clock) {
+      auto result = executor->schedule(*entry);
+      if (result != RCL_RET_OK) {
+        entry->registered = false;
+        if (entry->in_heap) {entry->clock->erase(*entry);}
+        executor->entries.erase(entry->id);
+        return result;
+      }
+    }
+  }
+  // Middleware may synchronously replay existing readiness while installing the callback.
+  auto result = rcl_executor_t::callback(*entry, true);
+  if (result != RCL_RET_OK) {
+    rcl_error_string_t error = rcl_get_error_string();
+    rcl_reset_error();
+    if (rcl_executor_remove(executor, entry->id) != RCL_RET_OK) {rcl_reset_error();}
+    RCL_SET_ERROR_MSG(error.str);
+    return result;
+  }
+  if (entry->entity && !entry->clock) {
+    std::lock_guard<std::mutex> lock(executor->mutex);
+    executor->enqueue(entry, rcl_executor_t::take_residual(*entry));
+  }
+  *registration = entry->id;
+  executor->control->ring();
+  return RCL_RET_OK;
 }
 
 rcl_ret_t rcl_executor_remove(rcl_executor_t * executor, rcl_executor_id_t registration)
 {
-  return boundary([&] {
-             std::shared_ptr<Entry> entry;
-             {
-               std::lock_guard<std::mutex> lock(executor->mutex);
-               auto found = executor->entries.find(registration);
-               if (found == executor->entries.end()) {return;}
-               entry = found->second;
-               entry->registered = false;
-               if (entry->in_heap) {
-                 entry->clock->erase(*entry);
-               }
-             }
-      // Clearing a readiness callback joins in-flight middleware callbacks.
-             check(rcl_executor_t::callback(*entry, false));
-             std::lock_guard<std::mutex> lock(executor->mutex);
-             if (entry->entity && !entry->clock) {
-               rcl_executor_t::keep_residual(*entry, entry->pending);
-             }
-             executor->entries.erase(registration);
-             executor->ready.erase(std::remove(executor->ready.begin(), executor->ready.end(),
-        entry),
-        executor->ready.end());
-             auto clock = entry->clock;
-             if (clock) {
-               auto remaining = std::find_if(executor->entries.begin(), executor->entries.end(),
-               [clock](const auto & pair) {return pair.second->clock == clock;});
-               if (remaining == executor->entries.end()) {
-                 if (clock->clock->type == RCL_ROS_TIME) {
-                   check(rcl_clock_remove_jump_callback(clock->clock, Clock::jump, clock));
-                 }
-                 executor->clocks.erase(clock->id);
-               } else {
-                 clock->clock = remaining->second->timer_clock;
-               }
-             }
-             executor->control->ring();
-    });
+  std::shared_ptr<Entry> entry;
+  {
+    std::lock_guard<std::mutex> lock(executor->mutex);
+    auto found = executor->entries.find(registration);
+    if (found == executor->entries.end()) {return RCL_RET_OK;}
+    entry = found->second;
+    entry->registered = false;
+    if (entry->in_heap) {
+      entry->clock->erase(*entry);
+    }
+  }
+  // Clearing a readiness callback joins in-flight middleware callbacks.
+  auto result = rcl_executor_t::callback(*entry, false);
+  if (result != RCL_RET_OK) {return result;}
+  std::lock_guard<std::mutex> lock(executor->mutex);
+  if (entry->entity && !entry->clock) {
+    rcl_executor_t::keep_residual(*entry, entry->pending);
+  }
+  executor->entries.erase(registration);
+  executor->unready(entry);
+  auto clock = entry->clock;
+  if (clock) {
+    auto remaining = std::find_if(executor->entries.begin(), executor->entries.end(),
+        [clock](const auto & pair) {return pair.second->clock == clock;});
+    if (remaining == executor->entries.end()) {
+      if (clock->clock->type == RCL_ROS_TIME) {
+        result = rcl_clock_remove_jump_callback(clock->clock, Clock::jump, clock);
+      }
+      executor->clocks.erase(clock->id);
+    } else {
+      clock->clock = remaining->second->timer_clock;
+    }
+  }
+  executor->control->ring();
+  return result;
 }
 
 rcl_ret_t rcl_executor_notify(
   rcl_executor_t * executor, rcl_executor_id_t registration, size_t count)
 {
-  return boundary([&] {
-             {
-               std::lock_guard<std::mutex> lock(executor->mutex);
-               auto found = executor->entries.find(registration);
-               if (found == executor->entries.end()) {return;}
-               executor->enqueue(found->second, count);
-             }
-             executor->control->ring();
-    });
+  {
+    std::lock_guard<std::mutex> lock(executor->mutex);
+    auto found = executor->entries.find(registration);
+    if (found == executor->entries.end()) {return RCL_RET_OK;}
+    executor->enqueue(found->second, count);
+  }
+  executor->control->ring();
+  return RCL_RET_OK;
 }
 
 static rcl_executor_result_t wait_impl(rcl_executor_t * executor, int64_t timeout_ns)
 {
   auto start = Steady::now();
-  try {
-    auto & control = *executor->control;
-    for (;; ) {
-      auto seen = control.bell.value.load(std::memory_order_acquire);
-      if (seen & 1) {return RCL_EXECUTOR_STOPPED;}
-      int64_t delay;
-      {
-        std::lock_guard<std::mutex> lock(executor->mutex);
-        delay = executor->timers();
-        if (executor->any_eligible()) {
-          return RCL_EXECUTOR_READY;
-        }
+  auto & control = *executor->control;
+  for (;; ) {
+    auto seen = control.bell.value.load(std::memory_order_acquire);
+    if (seen & 1) {return RCL_EXECUTOR_STOPPED;}
+    int64_t delay;
+    {
+      std::lock_guard<std::mutex> lock(executor->mutex);
+      if (executor->timers(&delay) != RCL_RET_OK) {return RCL_EXECUTOR_ERROR;}
+      if (executor->any_eligible()) {
+        return RCL_EXECUTOR_READY;
       }
-      auto heard = control.heard.exchange(seen, std::memory_order_acq_rel);
-      if (seen != heard) {
-        return RCL_EXECUTOR_INTERRUPTED;
-      }
-      if (timeout_ns >= 0) {
-        auto remaining = timeout_ns - std::chrono::duration_cast<Ns>(Steady::now() - start).count();
-        if (remaining <= 0) {return RCL_EXECUTOR_TIMEOUT;}
-        if (delay < 0 || remaining < delay) {delay = remaining;}
-      }
-      control.sleep(control.bell, seen, delay);
     }
-  } catch (const std::exception & error) {
-    RCL_SET_ERROR_MSG(error.what());
-    return RCL_EXECUTOR_ERROR;
+    auto heard = control.heard.exchange(seen, std::memory_order_acq_rel);
+    if (seen != heard) {
+      return RCL_EXECUTOR_INTERRUPTED;
+    }
+    if (timeout_ns >= 0) {
+      auto remaining = timeout_ns - std::chrono::duration_cast<Ns>(Steady::now() - start).count();
+      if (remaining <= 0) {return RCL_EXECUTOR_TIMEOUT;}
+      if (delay < 0 || remaining < delay) {delay = remaining;}
+    }
+    control.sleep(control.bell, seen, delay);
   }
 }
 
@@ -741,62 +834,66 @@ rcl_executor_result_t rcl_executor_next_excluding(
   rcl_executor_t * executor, rcl_executor_item_t * item,
   const rcl_executor_id_t * excluded, size_t excluded_count)
 {
-  try {
-    std::lock_guard<std::mutex> lock(executor->mutex);
-    if (executor->control->bell.value.load(std::memory_order_acquire) & 1) {
-      return RCL_EXECUTOR_STOPPED;
-    }
-    executor->timers();
-    std::shared_ptr<Entry> entry;
-    for (;; ) {
-      entry = executor->select(excluded, excluded_count);
-      if (!entry) {return RCL_EXECUTOR_TIMEOUT;}
-      auto found = std::find(executor->ready.begin(), executor->ready.end(), entry);
-      executor->ready.erase(found);
-      --entry->pending;
-      if (entry->pending) {executor->ready.push_back(entry);}
-      if (entry->clock) {
-        bool ready;
-        check(rcl_timer_is_ready(static_cast<const rcl_timer_t *>(entry->entity), &ready));
-        if (!ready) {
-          executor->schedule(*entry);
-          continue;
-        }
-      }
-      break;
-    }
-    *item = {};
-    item->registration = entry->id;
-    item->token = ++executor->token_sequence;
-    item->type = entry->type;
-    item->entity = entry->entity;
-    item->context = entry->context;
-    item->count = 1;
-    if (entry->type == RCL_EXECUTOR_TIMER) {
-      auto result = rcl_timer_call_with_info(
-        const_cast<rcl_timer_t *>(static_cast<const rcl_timer_t *>(entry->entity)),
-          &item->timer_info);
-      if (result == RCL_RET_TIMER_CANCELED) {return RCL_EXECUTOR_TIMEOUT;}
-      check(result);
-      executor->schedule(*entry);
-    }
-    ++executor->groups.at(entry->group).active;
-    ++entry->active;
-    executor->claims.emplace(item->token, entry);
-    rcl_executor_trace_item_claimed(executor, entry->id, entry->type, entry->group);
-    rcl_executor_trace_claim(executor, item, entry->group, executor->trace_client);
-    // Readiness wakes one thread; it passes the wake on while claimable work remains. A thread
-    // not yet asleep saw this work under the lock, or sleeps only until its next timer deadline.
-    if (executor->control->bell.sleepers.load(std::memory_order_seq_cst) &&
-      executor->any_eligible())
-    {
-      executor->control->ring(0, 1);
-    }
-    return RCL_EXECUTOR_READY;
-  } catch (const std::exception & error) {
-    RCL_SET_ERROR_MSG(error.what());
-    return RCL_EXECUTOR_ERROR;
+  std::unique_lock<std::mutex> lock(executor->mutex);
+  if (executor->control->bell.value.load(std::memory_order_acquire) & 1) {
+    return RCL_EXECUTOR_STOPPED;
   }
+  int64_t delay;
+  if (executor->timers(&delay) != RCL_RET_OK) {return RCL_EXECUTOR_ERROR;}
+  std::shared_ptr<Entry> entry;
+  for (;; ) {
+    entry = executor->select(excluded, excluded_count);
+    if (!entry) {return RCL_EXECUTOR_TIMEOUT;}
+    executor->unready(entry);
+    --entry->pending;
+    if (entry->pending) {executor->ready.push_back(entry);}
+    if (entry->clock) {
+      bool ready;
+      if (rcl_timer_is_ready(static_cast<const rcl_timer_t *>(entry->entity), &ready) !=
+        RCL_RET_OK)
+      {
+        return RCL_EXECUTOR_ERROR;
+      }
+      if (!ready) {
+        if (executor->schedule(*entry) != RCL_RET_OK) {return RCL_EXECUTOR_ERROR;}
+        continue;
+      }
+    }
+    break;
+  }
+  *item = {};
+  item->registration = entry->id;
+  item->type = entry->type;
+  item->entity = entry->entity;
+  item->context = entry->context;
+  item->count = 1;
+  item->token = executor->claim(entry);
+  if (entry->type == RCL_EXECUTOR_TIMER) {
+    // The timer's C callback runs in this call and may call back into the executor. The claim
+    // keeps its group busy and `calling` keeps the timer out of the heap meanwhile.
+    entry->calling = true;
+    lock.unlock();
+    auto result = rcl_timer_call_with_info(
+      const_cast<rcl_timer_t *>(static_cast<const rcl_timer_t *>(entry->entity)),
+      &item->timer_info);
+    lock.lock();
+    entry->calling = false;
+    auto scheduled = entry->registered ? executor->schedule(*entry) : RCL_RET_OK;
+    if (result != RCL_RET_OK || scheduled != RCL_RET_OK) {
+      executor->release(*executor->find_claim(item->token));
+      return result == RCL_RET_TIMER_CANCELED ? RCL_EXECUTOR_TIMEOUT : RCL_EXECUTOR_ERROR;
+    }
+  }
+  rcl_executor_trace_item_claimed(executor, entry->id, entry->type, entry->group);
+  rcl_executor_trace_claim(executor, item, entry->group, executor->trace_client);
+  // Readiness wakes one thread; it passes the wake on while claimable work remains. A thread
+  // not yet asleep saw this work under the lock, or sleeps only until its next timer deadline.
+  if (executor->control->bell.sleepers.load(std::memory_order_seq_cst) &&
+    executor->any_eligible())
+  {
+    executor->control->ring(0, 1);
+  }
+  return RCL_EXECUTOR_READY;
 }
 
 rcl_ret_t rcl_executor_complete(rcl_executor_t * executor, uint64_t token)
