@@ -17,6 +17,7 @@
 
 #include "rmw/rmw.h"
 #include "rcl/service.h"
+#include "./callback_fanout.h"
 #include "./service_event_publisher.h"
 
 struct rcl_service_impl_s
@@ -29,6 +30,7 @@ struct rcl_service_impl_s
   char * remapped_service_name;
   rosidl_type_hash_t type_hash;
   bool in_use_by_waitset;
+  rcl_callback_fanout_t * callback_fanout;
 };
 
 #endif  // RCL__SERVICE_IMPL_H_

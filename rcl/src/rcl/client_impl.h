@@ -18,6 +18,7 @@
 #include "rcl/client.h"
 #include "rcutils/stdatomic_helper.h"
 #include "rmw/rmw.h"
+#include "./callback_fanout.h"
 #include "./service_event_publisher.h"
 
 struct rcl_client_impl_s
@@ -31,6 +32,7 @@ struct rcl_client_impl_s
   char * remapped_service_name;
   rosidl_type_hash_t type_hash;
   bool in_use_by_waitset;
+  rcl_callback_fanout_t * callback_fanout;
 };
 
 #endif  // RCL__CLIENT_IMPL_H_
