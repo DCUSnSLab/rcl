@@ -1,0 +1,42 @@
+cmake_minimum_required(VERSION 3.16)
+project(rcl_executor)
+find_package(ament_cmake REQUIRED)
+find_package(rcl REQUIRED)
+find_package(Threads REQUIRED)
+add_library(${PROJECT_NAME} SHARED src/executor.cpp src/trace.cpp)
+# Errors cross the C API as return codes; a throw in the scheduler does not compile.
+set_source_files_properties(src/executor.cpp PROPERTIES COMPILE_OPTIONS -fno-exceptions)
+target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17)
+target_compile_definitions(${PROJECT_NAME} PRIVATE RCL_EXECUTOR_BUILDING_LIBRARY)
+set_target_properties(${PROJECT_NAME} PROPERTIES CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON)
+target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(${PROJECT_NAME} PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(${PROJECT_NAME} PUBLIC rcl::rcl PRIVATE Threads::Threads)
+install(TARGETS ${PROJECT_NAME} EXPORT ${PROJECT_NAME} LIBRARY DESTINATION lib)
+install(DIRECTORY include/ DESTINATION include)
+ament_export_targets(${PROJECT_NAME} HAS_LIBRARY_TARGET)
+ament_export_dependencies(rcl)
+if(BUILD_TESTING)
+  add_executable(test_c_api test/test_c_api.c)
+  target_link_libraries(test_c_api ${PROJECT_NAME})
+  add_test(NAME test_c_api COMMAND test_c_api)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_executor test/test_executor.cpp)
+  target_link_libraries(test_executor ${PROJECT_NAME} Threads::Threads)
+  find_package(osrf_testing_tools_cpp REQUIRED)
+  get_target_property(memory_tools_preload
+    osrf_testing_tools_cpp::memory_tools LIBRARY_PRELOAD_ENVIRONMENT_VARIABLE)
+  ament_add_gtest(test_rules test/test_rules.cpp ENV ${memory_tools_preload} TIMEOUT 60)
+  target_link_libraries(test_rules ${PROJECT_NAME} osrf_testing_tools_cpp::memory_tools
+    Threads::Threads)
+  # Compile the production scheduler with counting trace bodies, without changing the library.
+  ament_add_gtest(test_trace src/executor.cpp test/test_trace.cpp)
+  target_compile_features(test_trace PRIVATE cxx_std_17)
+  target_compile_definitions(test_trace PRIVATE RCL_EXECUTOR_BUILDING_LIBRARY)
+  target_include_directories(test_trace PRIVATE include)
+  target_link_libraries(test_trace rcl::rcl Threads::Threads)
+endif()
+ament_package()
