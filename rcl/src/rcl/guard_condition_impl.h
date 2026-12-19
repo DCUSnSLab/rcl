@@ -17,12 +17,15 @@
 
 #include "rcl/guard_condition.h"
 
+#include "./guard_condition_callback.h"
+
 struct rcl_guard_condition_impl_s
 {
   rmw_guard_condition_t * rmw_handle;
   bool allocated_rmw_guard_condition;
   rcl_guard_condition_options_t options;
   bool in_use_by_waitset;
+  rcl_guard_condition_callback_t * callback;
 };
 
 #endif  // RCL__GUARD_CONDITION_IMPL_H_
