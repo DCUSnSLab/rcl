@@ -549,6 +549,9 @@ rcl_service_set_on_new_request_callback(
  * An executor uses this one, so a callback set by the user keeps working.
  * After the call returns, a cleared callback is no longer called.
  * Events that happened while this callback was not set are reported to it when it is set.
+ * An executor that stops before handling every reported event gives the rest back with a NULL
+ * callback and user_data pointing to their `size_t` count. That call clears nothing; the events
+ * are reported again, to the callback that is set or to the next one.
  *
  * <hr>
  * Attribute          | Adherence

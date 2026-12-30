@@ -391,6 +391,21 @@ TEST_F(TestSubscriptionFixture, test_subscription_user_and_executor_callbacks) {
   ASSERT_EQ(
     RCL_RET_OK, rcl_subscription_set_on_new_message_callback(&subscription, count, &user));
   EXPECT_EQ(2u, user.load());
+
+  // Events an executor gives back go to the callback that is set, or to the next one.
+  const size_t unconsumed = 2;
+  ASSERT_EQ(
+    RCL_RET_OK, rcl_subscription_set_executor_callback(&subscription, nullptr, &unconsumed));
+  EXPECT_EQ(4u, executor.load());
+  ASSERT_EQ(
+    RCL_RET_OK, rcl_subscription_set_executor_callback(&subscription, nullptr, nullptr));
+  ASSERT_EQ(
+    RCL_RET_OK, rcl_subscription_set_executor_callback(&subscription, nullptr, &unconsumed));
+  EXPECT_EQ(4u, executor.load());
+  ASSERT_EQ(
+    RCL_RET_OK, rcl_subscription_set_executor_callback(&subscription, count, &executor));
+  EXPECT_EQ(6u, executor.load());
+  EXPECT_EQ(2u, user.load());
   ASSERT_EQ(
     RCL_RET_OK, rcl_subscription_set_executor_callback(&subscription, nullptr, nullptr));
   ASSERT_EQ(

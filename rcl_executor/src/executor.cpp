@@ -41,11 +41,6 @@ namespace
 using Steady = std::chrono::steady_clock;
 using Ns = std::chrono::nanoseconds;
 
-// The middleware reports a sample once, to the callback installed at that time. Credits a removed
-// registration did not consume stay here for the next registration of the same handle.
-std::mutex residual_mutex;
-std::unordered_map<const void *, size_t> residual;
-
 // A futex word and its sleeper count. A ringer that sees no sleeper is seen by the next
 // sleeper's futex compare.
 struct Word
@@ -261,31 +256,13 @@ struct rcl_executor_s
       std::lock_guard<std::mutex> lock(self->mutex);
       auto found = self->entries.find(entry->id);
       if (!entry->registered || found == self->entries.end()) {
-        keep_residual(*entry, count);
+        // rcl_executor_remove hands these back once the callback is cleared.
+        entry->pending += count;
         return;
       }
       self->enqueue(found->second, count);
     }
     self->control->ring(0, 1);
-  }
-
-  // shortcut: a sample that arrives while its registration is being removed allocates a map
-  // node here; replace the map with a slot in the entity when a test shows this race matters.
-  static void keep_residual(const Entry & entry, size_t count)
-  {
-    if (count == 0) {return;}
-    std::lock_guard<std::mutex> lock(residual_mutex);
-    residual[entry.entity] += count;
-  }
-
-  static size_t take_residual(const Entry & entry)
-  {
-    std::lock_guard<std::mutex> lock(residual_mutex);
-    auto found = residual.find(entry.entity);
-    if (found == residual.end()) {return 0;}
-    auto count = found->second;
-    residual.erase(found);
-    return count;
   }
 
   static void timer_changed(const void * data, size_t)
@@ -297,8 +274,22 @@ struct rcl_executor_s
 
   static rcl_ret_t callback(Entry & e, bool install)
   {
-    auto cb = install ? notification : nullptr;
-    const void * data = install ? &e : nullptr;
+    return set_callback(e, install ? notification : nullptr, install ? &e : nullptr);
+  }
+
+  // The middleware reports an event once. What a removed registration did not consume goes back
+  // to the entity, for its next registration; it must not outlive the entity.
+  static rcl_ret_t hand_back(Entry & e, size_t count)
+  {
+    if (e.type == RCL_EXECUTOR_GUARD_CONDITION) {
+      return rcl_trigger_guard_condition(
+        const_cast<rcl_guard_condition_t *>(static_cast<const rcl_guard_condition_t *>(e.entity)));
+    }
+    return set_callback(e, nullptr, &count);
+  }
+
+  static rcl_ret_t set_callback(Entry & e, rcl_event_callback_t cb, const void * data)
+  {
     switch (e.type) {
       case RCL_EXECUTOR_SUBSCRIPTION:
         return rcl_subscription_set_executor_callback(
@@ -320,7 +311,7 @@ struct rcl_executor_s
       case RCL_EXECUTOR_TIMER_OBSERVER:
         {
           auto timer = static_cast<const rcl_timer_t *>(e.entity);
-          auto changed = install ? timer_changed : nullptr;
+          auto changed = cb ? timer_changed : nullptr;
           auto result = rcl_timer_set_on_schedule_change_callback(timer, changed, data);
           if (result != RCL_RET_OK) {return result;}
           return rcl_timer_set_on_reset_callback(const_cast<rcl_timer_t *>(timer), changed, data);
@@ -747,10 +738,6 @@ rcl_ret_t rcl_executor_add(
     RCL_SET_ERROR_MSG(error.str);
     return result;
   }
-  if (entry->entity && !entry->clock) {
-    std::lock_guard<std::mutex> lock(executor->mutex);
-    executor->enqueue(entry, rcl_executor_t::take_residual(*entry));
-  }
   *registration = entry->id;
   executor->control->ring();
   return RCL_RET_OK;
@@ -772,10 +759,8 @@ rcl_ret_t rcl_executor_remove(rcl_executor_t * executor, rcl_executor_id_t regis
   // Clearing a readiness callback joins in-flight middleware callbacks.
   auto result = rcl_executor_t::callback(*entry, false);
   if (result != RCL_RET_OK) {return result;}
-  std::lock_guard<std::mutex> lock(executor->mutex);
-  if (entry->entity && !entry->clock) {
-    rcl_executor_t::keep_residual(*entry, entry->pending);
-  }
+  std::unique_lock<std::mutex> lock(executor->mutex);
+  const size_t unconsumed = entry->entity && !entry->clock ? entry->pending : 0;
   executor->entries.erase(registration);
   executor->unready(entry);
   auto clock = entry->clock;
@@ -790,6 +775,11 @@ rcl_ret_t rcl_executor_remove(rcl_executor_t * executor, rcl_executor_id_t regis
     } else {
       clock->clock = remaining->second->timer_clock;
     }
+  }
+  lock.unlock();
+  if (unconsumed) {
+    auto returned = rcl_executor_t::hand_back(*entry, unconsumed);
+    if (result == RCL_RET_OK) {result = returned;}
   }
   executor->control->ring();
   return result;
