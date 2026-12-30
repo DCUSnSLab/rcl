@@ -77,7 +77,8 @@ typedef struct rcl_executor_item_s
 // in wait-set slot order: timers, subscriptions, services, clients, then waitables
 // (event/guard/work/observer). New readiness, including timers becoming due mid-round, waits
 // for the next round. Busy exclusive groups are omitted from new rounds; within a round their
-// timers remain, while other entities are consumed and skipped. When a round is exhausted,
+// timers remain, while other entities are consumed and skipped. Work that was passed over for its
+// busy group goes first in the next round, in the order it was passed over. When a round is exhausted,
 // rcl_executor_next() returns RCL_EXECUTOR_TIMEOUT and the next call starts a new round.
 /**
  * Attribute          | Adherence
