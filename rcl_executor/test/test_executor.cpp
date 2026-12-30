@@ -10,6 +10,7 @@
 #include <rcl_executor/executor.h>
 #include <rcl/rcl.h>
 #include <rcl/error_handling.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -93,6 +94,24 @@ TEST_F(Core, no_spin_when_only_busy_groups_have_work)
   EXPECT_EQ(RCL_EXECUTOR_TIMEOUT, rcl_executor_wait(executor, 20000000));
   EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(19));
   EXPECT_EQ(RCL_RET_OK, rcl_executor_complete(executor, item.token));
+}
+
+TEST_F(Core, work_passed_over_for_a_busy_group_goes_first)
+{
+  ASSERT_EQ(RCL_RET_OK, rcl_executor_add_group(executor, 1, RCL_EXECUTOR_MUTUALLY_EXCLUSIVE));
+  std::vector<uint64_t> ids{add(1), add(1), add(1)};
+  for (auto id : ids) {ASSERT_EQ(RCL_RET_OK, rcl_executor_notify(executor, id, 9));}
+  std::vector<uint64_t> claimed;
+  while (claimed.size() < 9) {
+    rcl_executor_item_t item{}, other{};
+    if (rcl_executor_next(executor, &item) != RCL_EXECUTOR_READY) {continue;}
+    claimed.push_back(item.registration);
+    // Another thread looks for work while the group is busy.
+    EXPECT_EQ(RCL_EXECUTOR_TIMEOUT, rcl_executor_next(executor, &other));
+    EXPECT_EQ(RCL_EXECUTOR_TIMEOUT, rcl_executor_next(executor, &other));
+    ASSERT_EQ(RCL_RET_OK, rcl_executor_complete(executor, item.token));
+  }
+  for (auto id : ids) {EXPECT_EQ(3, std::count(claimed.begin(), claimed.end(), id));}
 }
 
 TEST_F(Core, retained_handle_and_signal_stop)

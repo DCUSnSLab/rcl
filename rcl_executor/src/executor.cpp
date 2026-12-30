@@ -154,6 +154,8 @@ struct Entry
   void * context;
   uint64_t group;
   uint64_t order = 0;
+  // Set when ready work was passed over for its busy exclusive group; the lowest goes first.
+  uint64_t passed_over = 0;
   size_t pending = 0;
   size_t active = 0;
   bool registered = true;
@@ -248,6 +250,7 @@ struct rcl_executor_s
   bool in_round = false;
   uint64_t sequence = 0;
   uint64_t clock_sequence = 0;
+  uint64_t passed_over_sequence = 0;
   rcl_executor_trace_client_t trace_client = RCL_EXECUTOR_TRACE_OTHER;
 
   static void notification(const void * data, size_t count)
@@ -422,6 +425,18 @@ struct rcl_executor_s
     return group.enabled && (group.type == RCL_EXECUTOR_REENTRANT || group.active == 0);
   }
 
+  // Without this, the first slot of an exclusive group would run every time the group is free.
+  void pass_over(Entry & entry)
+  {
+    if (entry.passed_over || !entry.registered || !entry.pending) {return;}
+    auto found = groups.find(entry.group);
+    if (found != groups.end() && found->second.type != RCL_EXECUTOR_REENTRANT &&
+      found->second.active != 0)
+    {
+      entry.passed_over = ++passed_over_sequence;
+    }
+  }
+
   static int kind(const Entry & entry)
   {
     switch (entry.type) {
@@ -437,9 +452,11 @@ struct rcl_executor_s
   {
     round.clear();
     for (auto & entry : ready) {
-      if (eligible(*entry)) {round.push_back(entry);}
+      if (eligible(*entry)) {round.push_back(entry);} else {pass_over(*entry);}
     }
     std::sort(round.begin(), round.end(), [](const auto & a, const auto & b) {
+        // UINT64_MAX when never passed over.
+        if (a->passed_over != b->passed_over) {return a->passed_over - 1 < b->passed_over - 1;}
         if (kind(*a) != kind(*b)) {return kind(*a) < kind(*b);}
         if (a->order != b->order) {return a->order < b->order;}
         return a->id < b->id;
@@ -455,6 +472,7 @@ struct rcl_executor_s
     for (auto it = round.begin(); it != round.end(); ) {
       auto entry = *it;
       if (!eligible(*entry)) {
+        pass_over(*entry);
         if (entry->registered && entry->pending && entry->type == RCL_EXECUTOR_TIMER) {
           ++it;
         } else {
@@ -464,6 +482,7 @@ struct rcl_executor_s
       }
       if (!allowed(entry)) {++it; continue;}
       round.erase(it);
+      entry->passed_over = 0;
       return entry;
     }
     in_round = false;
