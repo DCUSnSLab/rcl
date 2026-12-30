@@ -285,6 +285,49 @@ TEST(CoreRound, wait_set_skips_busy_groups_without_losing_their_backlog)
   rcl_executor_destroy(executor);
 }
 
+// Readiness a removed registration did not consume belongs to the entity, not to its address.
+TEST_F(Core, unconsumed_readiness_stays_with_its_entity)
+{
+  auto options = rcl_get_zero_initialized_init_options();
+  ASSERT_EQ(RCL_RET_OK, rcl_init_options_init(&options, rcl_get_default_allocator()));
+  auto context = rcl_get_zero_initialized_context();
+  ASSERT_EQ(RCL_RET_OK, rcl_init(0, nullptr, &options, &context));
+  auto gc = rcl_get_zero_initialized_guard_condition();
+  ASSERT_EQ(RCL_RET_OK,
+    rcl_guard_condition_init(&gc, &context, rcl_guard_condition_get_default_options()));
+  auto add_guard = [&] {
+      uint64_t id = 0;
+      EXPECT_EQ(RCL_RET_OK,
+        rcl_executor_add(executor, RCL_EXECUTOR_GUARD_CONDITION, &gc, nullptr, 0, &id));
+      return id;
+    };
+  rcl_executor_item_t item{};
+  auto id = add_guard();
+  ASSERT_EQ(RCL_RET_OK, rcl_trigger_guard_condition(&gc));
+  ASSERT_EQ(RCL_RET_OK, rcl_executor_remove(executor, id));
+
+  // The same entity gets it back.
+  id = add_guard();
+  ASSERT_EQ(RCL_EXECUTOR_READY, rcl_executor_next(executor, &item));
+  ASSERT_EQ(RCL_RET_OK, rcl_executor_complete(executor, item.token));
+  EXPECT_EQ(RCL_EXECUTOR_TIMEOUT, rcl_executor_next(executor, &item));
+  ASSERT_EQ(RCL_RET_OK, rcl_trigger_guard_condition(&gc));
+  ASSERT_EQ(RCL_RET_OK, rcl_executor_remove(executor, id));
+
+  // A new entity at the same address does not.
+  ASSERT_EQ(RCL_RET_OK, rcl_guard_condition_fini(&gc));
+  gc = rcl_get_zero_initialized_guard_condition();
+  ASSERT_EQ(RCL_RET_OK,
+    rcl_guard_condition_init(&gc, &context, rcl_guard_condition_get_default_options()));
+  id = add_guard();
+  EXPECT_EQ(RCL_EXECUTOR_TIMEOUT, rcl_executor_next(executor, &item));
+  EXPECT_EQ(RCL_RET_OK, rcl_executor_remove(executor, id));
+  EXPECT_EQ(RCL_RET_OK, rcl_guard_condition_fini(&gc));
+  EXPECT_EQ(RCL_RET_OK, rcl_shutdown(&context));
+  EXPECT_EQ(RCL_RET_OK, rcl_context_fini(&context));
+  EXPECT_EQ(RCL_RET_OK, rcl_init_options_fini(&options));
+}
+
 TEST_F(Core, pending_removal_and_late_notification_are_safe)
 {
   auto source = add();

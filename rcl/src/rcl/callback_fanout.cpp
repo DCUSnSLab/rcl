@@ -70,6 +70,22 @@ rcl_callback_fanout_set(
   rcl_callback_fanout_install_t install, void * rmw_entity)
 {
   rcl_callback_fanout_t * state;
+  if (slot == RCL_CALLBACK_FANOUT_EXECUTOR && !callback && user_data) {
+    {
+      std::lock_guard<std::mutex> lock(creation_mutex);
+      state = *fanout;
+    }
+    if (state) {
+      const size_t count = *static_cast<const size_t *>(user_data);
+      std::lock_guard<std::recursive_mutex> lock(state->mutex);
+      if (state->callbacks[slot]) {
+        state->callbacks[slot](state->user_data[slot], count);
+      } else {
+        state->unread[slot] += count;
+      }
+    }
+    return RCL_RET_OK;
+  }
   {
     std::lock_guard<std::mutex> lock(creation_mutex);
     if (!*fanout) {

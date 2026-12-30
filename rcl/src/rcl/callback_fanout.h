@@ -38,6 +38,10 @@ typedef rmw_ret_t (* rcl_callback_fanout_install_t)(
   void * rmw_entity, rmw_event_callback_t callback, const void * user_data);
 
 /// Set one slot; `*fanout` is created on first use and owned by the entity.
+/**
+ * For the executor slot, a NULL callback with non-NULL user_data clears nothing. It reports the
+ * `size_t` events at user_data again, to the callback that is set or to the next one.
+ */
 rcl_ret_t
 rcl_callback_fanout_set(
   rcl_callback_fanout_t ** fanout, const rcl_allocator_t * allocator,
